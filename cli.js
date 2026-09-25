@@ -222,3 +222,42 @@ const COMMANDS = {
     }
     if (head.branch && !refs.has(head.ref)) out(`* ${head.branch}\n`);
   },
+
+  checkout(args) {
+    const { flags, rest, after } = parse(args, { bool: ['f', 'force'], value: ['b', 'B'], alias: { f: 'force' } });
+    const r = repo();
+    if (after.length || (rest.length && args.includes('--') && !flags.b)) {
+      const idx = r.readIndex();
+      for (const p of after) {
+        const rel = path.relative(r.root, path.resolve(process.cwd(), p)).split(path.sep).join('/');
+        const hits = idx.stage0().filter((e) => e.path === rel || e.path.startsWith(`${rel}/`));
+        if (!hits.length) die(`pathspec '${p}' did not match any file(s) known to twig`);
+        for (const e of hits) {
+          r.writeBlobTo(e.path, { mode: e.mode.toString(8), sha: e.sha });
+          idx.set(r.statEntry(e.path, e.sha));
+        }
+      }
+      r.writeIndex(idx);
+      return;
+    }
+    const head = r.head();
+    const newBranch = flags.b ?? flags.B;
+    if (newBranch) {
+      if (r.readRef(`refs/heads/${newBranch}`) && !flags.B) die(`a branch named '${newBranch}' already exists`);
+      const startSha = rest[0] ? r.resolveCommit(rest[0]) : head.sha ?? die('cannot create a branch: no commits yet');
+      if (startSha !== head.sha) r.transition(r.headMap(), r.commitMap(startSha));
+      r.updateRef(`refs/heads/${newBranch}`, startSha);
+      r.setHeadBranch(newBranch);
+      err(`Switched to a new branch '${newBranch}'`);
+      return;
+    }
+    const target = rest[0] ?? die('you must say which branch or commit to check out');
+    const branchSha = r.readRef(`refs/heads/${target}`);
+    if (branchSha && head.branch === target) { err(`Already on '${target}'`); return; }
+    const sha = branchSha ?? r.resolveCommit(target);
+    if (flags.force) r.forceTo(r.commitMap(sha)); else r.transition(r.headMap(), r.commitMap(sha));
+    if (branchSha) { r.setHeadBranch(target); err(`Switched to branch '${target}'`); } else {
+      fs.writeFileSync(path.join(r.gitDir, 'HEAD'), `${sha}\n`);
+      err(`Note: switching to '${target}'.\n\nYou are in 'detached HEAD' state. Create a branch to keep your work: twig checkout -b <name>\n\nHEAD is now at ${short(sha)} ${subject(r.readCommit(sha))}`);
+    }
+  },
