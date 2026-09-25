@@ -80,3 +80,92 @@ const COMMANDS = {
     r.rm(cwdSpecs([...rest, ...after]), { cached: flags.cached, force: flags.force });
     for (const p of [...rest, ...after]) out(`rm '${p}'\n`);
   },
+
+  commit(args) {
+    const { flags } = parse(args, { bool: ['a', 'all', 'allow-empty', 'q', 'quiet'], value: ['m', 'message'], alias: { a: 'all', m: 'message', q: 'quiet' } });
+    const r = repo();
+    const res = r.commit(flags.message, { allowEmpty: flags['allow-empty'], all: flags.all });
+    const c = r.readCommit(res.sha);
+    if (!flags.quiet) out(`[${res.branch ?? 'detached HEAD'}${res.root ? ' (root-commit)' : ''} ${short(res.sha)}] ${subject(c)}\n`);
+  },
+
+  status(args) {
+    const { flags } = parse(args, { bool: ['s', 'short', 'porcelain', 'b', 'branch'], alias: { s: 'short' } });
+    const r = repo();
+    const st = r.status();
+    const head = r.head();
+    if (flags.short || flags.porcelain) {
+      const rows = new Map();
+      for (const [p, c] of st.staged) rows.set(p, [c, ' ']);
+      for (const [p, c] of st.unstaged) rows.set(p, [rows.get(p)?.[0] ?? ' ', c]);
+      for (const [p, c] of st.unmerged) rows.set(p, [c[0], c[1]]);
+      const keys = [...rows.keys()].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+      if (flags.branch) out(`## ${head.branch ?? 'HEAD (no branch)'}\n`);
+      for (const p of keys) out(`${rows.get(p).join('')} ${p}\n`);
+      for (const p of st.untracked) out(`?? ${p}\n`);
+      return;
+    }
+    out(head.branch ? `On branch ${head.branch}\n` : `HEAD detached at ${short(head.sha ?? '')}\n`);
+    if (!head.sha) out('\nNo commits yet\n');
+    const word = { A: 'new file:  ', M: 'modified:  ', D: 'deleted:   ' };
+    const block = (title, lines) => { if (lines.length) out(`\n${title}\n${lines.map((l) => `\t${l}`).join('\n')}\n`); };
+    if (st.unmerged.size) block('Unmerged paths:', [...st.unmerged].map(([p, c]) => `${{ UU: 'both modified:   ', AA: 'both added:      ', UD: 'deleted by them: ', DU: 'deleted by us:   ' }[c]}${p}`));
+    block('Changes to be committed:', [...st.staged].map(([p, c]) => `${word[c]} ${p}`));
+    block('Changes not staged for commit:', [...st.unstaged].map(([p, c]) => `${word[c]} ${p}`));
+    block('Untracked files:', st.untracked);
+    if (!st.staged.size && !st.unstaged.size && !st.unmerged.size) {
+      out(st.untracked.length ? '\nnothing added to commit but untracked files present (use "twig add" to track)\n' : '\nnothing to commit, working tree clean\n');
+    }
+  },
+
+  log(args) {
+    const { flags, rest } = parse(args, { bool: ['oneline', 'decorate', 'all'], value: ['n', 'max-count', 'format', 'pretty'], alias: { 'max-count': 'n', pretty: 'format' } });
+    const r = repo();
+    const starts = flags.all
+      ? [...new Set([...r.listRefs('refs/heads/').values(), ...r.listRefs('refs/tags/').values(), ...(r.head().sha ? [r.head().sha] : [])])].map((s) => r.peel(s))
+      : [r.resolveCommit(rest[0] ?? 'HEAD')];
+    if (!starts[0] && !flags.all) die('your current branch does not have any commits yet');
+    let commits = r.walkCommits(starts);
+    if (flags.n) commits = commits.slice(0, Number(flags.n));
+    const deco = flags.decorate || process.stdout.isTTY ? decorations(r) : new Map();
+    const tag = (c) => (deco.has(c.sha) ? ` (${deco.get(c.sha).join(', ')})` : '');
+    let fmt = flags.format?.replace(/^(?:t?format:)/, '');
+    if (flags.oneline) { fmt = null; }
+    commits.forEach((c, i) => {
+      if (flags.oneline) out(`${short(c.sha)}${tag(c)} ${subject(c)}\n`);
+      else if (fmt !== undefined) out(`${formatCommit(fmt, c)}\n`);
+      else out(`${i ? '\n' : ''}${logEntry(c, tag(c))}`);
+    });
+  },
+
+  diff(args) {
+    const { flags, rest } = parse(args, { bool: ['staged', 'cached', 'name-only', 'name-status', 'numstat'] });
+    const r = repo();
+    const mode = flags['name-only'] ? 'name-only' : flags['name-status'] ? 'name-status' : flags.numstat ? 'numstat' : 'patch';
+    const load = loaderFor(r);
+    const count = (a, b) => {
+      const da = a ? load(a) : Buffer.alloc(0), db = b ? load(b) : Buffer.alloc(0);
+      if (isBinary(da) || isBinary(db)) return '-\t-';
+      const c = countChanges(splitLines(toBin(da)), splitLines(toBin(db)));
+      return `${c.add}\t${c.del}`;
+    };
+    let A, B;
+    if (rest.length >= 2) { A = r.commitMap(r.resolveCommit(rest[0])); B = r.commitMap(r.resolveCommit(rest[1])); }
+    else if (flags.staged || flags.cached) { A = r.headMap(); B = r.indexMap(); }
+    else {
+      const idx = r.readIndex();
+      A = new Map(); B = new Map();
+      for (const e of idx.stage0()) {
+        const state = r.workState(e);
+        if (!state) continue;
+        A.set(e.path, { mode: e.mode.toString(8), sha: e.sha });
+        if (state === 'modified') {
+          const data = r.readWorkFile(e.path);
+          const m = fs.lstatSync(r.abs(e.path));
+          B.set(e.path, { mode: m.isSymbolicLink() ? '120000' : m.mode & 0o100 ? '100755' : '100644', sha: blobSha(data), data });
+        }
+      }
+      for (const p of idx.conflictedPaths()) out(`* Unmerged path ${p}\n`);
+    }
+    outBin(diffMaps(A, B, load, mode, count));
+  },
