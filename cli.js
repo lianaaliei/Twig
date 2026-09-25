@@ -169,3 +169,56 @@ const COMMANDS = {
     }
     outBin(diffMaps(A, B, load, mode, count));
   },
+
+  show(args) {
+    const { rest } = parse(args, {});
+    const r = repo();
+    const c = r.readCommit(r.resolveCommit(rest[0] ?? 'HEAD'));
+    out(logEntry(c));
+    if (c.parents.length > 1) return;
+    const A = c.parents.length ? r.commitMap(c.parents[0]) : new Map();
+    const diff = diffMaps(A, r.commitMap(c.sha), loaderFor(r));
+    if (diff) { out('\n'); outBin(diff); }
+  },
+
+  branch(args) {
+    const { flags, rest } = parse(args, { bool: ['d', 'D', 'show-current', 'v'], value: ['m'], alias: {} });
+    const r = repo();
+    const head = r.head();
+    if (flags['show-current']) { if (head.branch) out(`${head.branch}\n`); return; }
+    if (flags.d || flags.D) {
+      for (const name of rest) {
+        const sha = r.readRef(`refs/heads/${name}`);
+        if (!sha) die(`branch '${name}' not found`);
+        if (head.branch === name) die(`cannot delete branch '${name}' checked out at '${r.root}'`);
+        if (flags.d && !r.ancestors(head.sha).has(sha)) die(`the branch '${name}' is not fully merged.\nIf you are sure you want to delete it, run 'twig branch -D ${name}'`);
+        r.deleteRef(`refs/heads/${name}`);
+        out(`Deleted branch ${name} (was ${short(sha)}).\n`);
+      }
+      return;
+    }
+    if (flags.m) {
+      const [from, to] = rest.length ? [flags.m, rest[0]] : [head.branch, flags.m];
+      const sha = r.readRef(`refs/heads/${from}`) ?? die(`branch '${from}' not found`);
+      if (r.readRef(`refs/heads/${to}`)) die(`a branch named '${to}' already exists`);
+      r.updateRef(`refs/heads/${to}`, sha);
+      r.deleteRef(`refs/heads/${from}`);
+      if (head.branch === from) r.setHeadBranch(to);
+      return;
+    }
+    if (rest.length) {
+      const [name, start] = rest;
+      if (!/^[^\s~^:?*[\\]+$/.test(name) || name.startsWith('-') || name.endsWith('/') || name.includes('..')) die(`'${name}' is not a valid branch name`);
+      if (r.readRef(`refs/heads/${name}`)) die(`a branch named '${name}' already exists`);
+      const sha = start ? r.resolveCommit(start) : head.sha ?? die('not a valid object name: HEAD (no commits yet)');
+      r.updateRef(`refs/heads/${name}`, sha);
+      return;
+    }
+    const refs = r.listRefs('refs/heads/');
+    if (!head.branch && head.sha) out(`* (HEAD detached at ${short(head.sha)})\n`);
+    for (const [ref, sha] of refs) {
+      const name = ref.slice(11);
+      out(`${name === head.branch ? '*' : ' '} ${name}${flags.v ? ` ${short(sha)} ${subject(r.readCommit(sha))}` : ''}\n`);
+    }
+    if (head.branch && !refs.has(head.ref)) out(`* ${head.branch}\n`);
+  },
