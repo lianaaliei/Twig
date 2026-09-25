@@ -41,3 +41,42 @@ function parse(args, { bool = [], value = [], alias = {} }) {
 
 const cwdSpecs = (paths) => paths.map((p) => ({ path: p, cwd: process.cwd() }));
 const repo = () => Repo.discover(process.cwd());
+
+function decorations(r) {
+  const map = new Map();
+  const add = (sha, label) => map.set(sha, [...(map.get(sha) ?? []), label]);
+  const head = r.head();
+  for (const [ref, sha] of r.listRefs('refs/heads/')) add(sha, ref === head.ref ? `HEAD -> ${ref.slice(11)}` : ref.slice(11));
+  for (const [ref, sha] of r.listRefs('refs/tags/')) add(sha, `tag: ${ref.slice(10)}`);
+  if (!head.ref && head.sha) add(head.sha, 'HEAD');
+  for (const [sha, labels] of map) map.set(sha, labels.sort((a, b) => (b.startsWith('HEAD') - a.startsWith('HEAD'))));
+  return map;
+}
+
+function loaderFor(r) {
+  return (side) => side.data ?? r.store.readAs(side.sha, 'blob');
+}
+
+const COMMANDS = {
+  init(args) {
+    const { flags, rest } = parse(args, { value: ['b', 'initial-branch'], alias: { b: 'initial-branch' } });
+    const dir = path.resolve(rest[0] ?? '.');
+    fs.mkdirSync(dir, { recursive: true });
+    const { existed } = Repo.init(dir, flags['initial-branch'] ?? 'main');
+    out(`${existed ? 'Reinitialized existing' : 'Initialized empty'} Git repository in ${path.join(dir, '.git')}/\n`);
+  },
+
+  add(args) {
+    const { flags, rest, after } = parse(args, { bool: ['A', 'all', 'u'], alias: { A: 'all' } });
+    const specs = [...rest, ...after];
+    if (flags.all && !specs.length) specs.push('.');
+    if (!specs.length) die('nothing specified, nothing added.\nMaybe you wanted to say \'twig add .\'?');
+    repo().add(cwdSpecs(specs));
+  },
+
+  rm(args) {
+    const { flags, rest, after } = parse(args, { bool: ['cached', 'f', 'force'], alias: { f: 'force' } });
+    const r = repo();
+    r.rm(cwdSpecs([...rest, ...after]), { cached: flags.cached, force: flags.force });
+    for (const p of [...rest, ...after]) out(`rm '${p}'\n`);
+  },
