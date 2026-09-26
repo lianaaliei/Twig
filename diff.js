@@ -68,3 +68,71 @@ function myers(A, B, a0, a1, b0, b1) {
   }
   return rev.reverse();
 }
+
+/** Group edits into unified-diff hunks with `ctx` lines of context. */
+export function hunks(A, B, ctx = 3) {
+  const edits = diffEdits(A, B);
+  const changed = [];
+  edits.forEach((e, i) => { if (e.op !== '=') changed.push(i); });
+  if (!changed.length) return [];
+  const blocks = [];
+  let first = changed[0], last = changed[0];
+  for (const i of changed.slice(1)) {
+    if (i - last - 1 > 2 * ctx) { blocks.push([first, last]); first = i; }
+    last = i;
+  }
+  blocks.push([first, last]);
+  return blocks.map(([f, l]) => {
+    const lo = Math.max(0, f - ctx), hi = Math.min(edits.length - 1, l + ctx);
+    const slice = edits.slice(lo, hi + 1);
+    const aBefore = edits.slice(0, lo).filter((e) => e.op !== '+').length;
+    const bBefore = edits.slice(0, lo).filter((e) => e.op !== '-').length;
+    const aCount = slice.filter((e) => e.op !== '+').length;
+    const bCount = slice.filter((e) => e.op !== '-').length;
+    // git shows the nearest earlier "function-like" line (starts with a letter, _ or $) after the second @@
+    let func = '';
+    for (let i = aBefore - 1; i >= 0; i--) {
+      if (/^[A-Za-z_$]/.test(A[i])) { func = A[i].replace(/\s+$/, '').slice(0, 80); break; }
+    }
+    return {
+      func, aStart: aCount ? aBefore + 1 : aBefore, aCount, bStart: bCount ? bBefore + 1 : bBefore, bCount,
+      lines: slice.map((e) => ({ op: e.op, text: e.op === '+' ? B[e.b] : A[e.a] })),
+    };
+  });
+}
+
+const range = (start, count) => (count === 1 ? `${start}` : `${start},${count}`);
+
+export function formatHunks(hs) {
+  let out = '';
+  for (const h of hs) {
+    out += `@@ -${range(h.aStart, h.aCount)} +${range(h.bStart, h.bCount)} @@${h.func ? ` ${h.func}` : ''}\n`;
+    for (const { op, text } of h.lines) {
+      const p = op === '=' ? ' ' : op;
+      out += text.endsWith('\n') ? `${p}${text}` : `${p}${text}\n\\ No newline at end of file\n`;
+    }
+  }
+  return out;
+}
+
+/** Count of added and removed lines (for --stat style summaries). */
+export function countChanges(A, B) {
+  let add = 0, del = 0;
+  for (const e of diffEdits(A, B)) { if (e.op === '+') add++; else if (e.op === '-') del++; }
+  return { add, del };
+}
+
+// ───────────────────────────── three-way merge ─────────────────────────────
+
+/** Changed regions of `base` -> `other`: {s, e} are base line bounds, `lines` the replacement. */
+function changes(base, other) {
+  const out = [];
+  let cur = null;
+  let bpos = 0;
+  for (const e of diffEdits(base, other)) {
+    if (e.op === '=') { cur = null; bpos = e.a + 1; continue; }
+    if (!cur) { cur = { s: e.op === '-' ? e.a : bpos, e: e.op === '-' ? e.a : bpos, lines: [] }; out.push(cur); }
+    if (e.op === '-') { cur.e = e.a + 1; bpos = e.a + 1; } else cur.lines.push(other[e.b]);
+  }
+  return out;
+}
