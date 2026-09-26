@@ -375,3 +375,37 @@ const COMMANDS = {
       out(`${flags.short ? short(sha) : sha}\n`);
     }
   },
+
+  config(args) {
+    const { flags, rest } = parse(args, { bool: ['list', 'l'], alias: { l: 'list' } });
+    const r = repo();
+    if (flags.list) { for (const [k, v] of r.config()) out(`${k}=${v}\n`); return; }
+    if (rest.length === 2) r.setConfig(rest[0], rest[1]);
+    else if (rest.length === 1) { const v = r.config().get(rest[0].toLowerCase()); if (v === undefined) process.exitCode = 1; else out(`${v}\n`); } else die('usage: twig config [--list] <key> [<value>]');
+  },
+};
+COMMANDS.switch = (args) => COMMANDS.checkout(args[0] === '-c' ? ['-b', ...args.slice(1)] : args);
+
+const HELP = `twig - a Git implementation in Node.js (reads and writes real Git repositories)
+
+start     init
+work      add  rm  status  diff  commit  reset
+history   log  show  tag
+branches  branch  checkout  switch  merge
+plumbing  cat-file  ls-files  ls-tree  hash-object  write-tree  rev-parse  config
+`;
+
+export function main(argv) {
+  const [cmd, ...args] = argv;
+  if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') { out(HELP); return; }
+  if (cmd === '--version') { out('twig version 1.0.0\n'); return; }
+  const fn = COMMANDS[cmd];
+  if (!fn) { err(`twig: '${cmd}' is not a twig command. Run 'twig help'.`); process.exitCode = 1; return; }
+  try {
+    fn(args);
+  } catch (e) {
+    if (!(e instanceof TwigError)) throw e;
+    err(`fatal: ${e.message}`);
+    process.exitCode = 128;
+  }
+}
