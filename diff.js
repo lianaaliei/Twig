@@ -196,3 +196,27 @@ export function merge3(base, ours, theirs, labels = {}) {
     else seq.push(...refine(mine, other));
   }
   seq.push({ t: 'text', lines: base.slice(pos) });
+
+  // fuse neighbouring conflicts that only a few common lines apart (entries are never fused across a clean change)
+  const fused = [];
+  for (const item of seq) {
+    const prev = fused[fused.length - 1], before = fused[fused.length - 2];
+    if (item.t === 'text' && prev?.t === 'text') {      // coalesce adjacent plain text
+      fused[fused.length - 1] = { t: 'text', lines: [...prev.lines, ...item.lines] };
+    } else if (item.t === 'conflict' && prev?.t === 'text' && prev.lines.length <= 3 && before?.t === 'conflict') {
+      fused.pop(); fused.pop();
+      fused.push({ t: 'conflict', mine: [...before.mine, ...prev.lines, ...item.mine],
+        theirs: [...before.theirs, ...prev.lines, ...item.theirs] });
+    } else fused.push(item);
+  }
+
+  const out = [];
+  let conflicts = 0;
+  for (const item of fused) {
+    if (item.t === 'conflict') {
+      conflicts++;
+      out.push(`<<<<<<< ${lo}\n`, ...withEol(item.mine), '=======\n', ...withEol(item.theirs), `>>>>>>> ${lt}\n`);
+    } else out.push(...item.lines);
+  }
+  return { lines: out, conflicts };
+}
