@@ -331,3 +331,47 @@ const COMMANDS = {
     else if (o.type === 'tree') for (const e of parseTree(o.data)) out(`${e.mode.padStart(6, '0')} ${e.mode === MODE_TREE ? 'tree' : 'blob'} ${e.sha}\t${e.name}\n`);
     else process.stdout.write(o.data);
   },
+
+  'ls-files'(args) {
+    const { flags } = parse(args, { bool: ['s', 'stage'], alias: { stage: 's' } });
+    for (const e of repo().readIndex().entries()) out(flags.s ? `${e.mode.toString(8)} ${e.sha} ${e.stage}\t${e.path}\n` : `${e.path}\n`);
+  },
+
+  'ls-tree'(args) {
+    const { flags, rest } = parse(args, { bool: ['r', 'name-only'] });
+    const r = repo();
+    let sha = r.resolve(rest[0] ?? 'HEAD') ?? die(`not a valid object name ${rest[0]}`);
+    if (r.store.read(sha).type === 'commit') sha = r.readCommit(sha).tree;
+    const walk = (tree, prefix) => {
+      for (const e of parseTree(r.store.readAs(tree, 'tree'))) {
+        const p = prefix + e.name;
+        if (flags.r && e.mode === MODE_TREE) { walk(e.sha, `${p}/`); continue; }
+        out(flags['name-only'] ? `${p}\n` : `${e.mode.padStart(6, '0')} ${e.mode === MODE_TREE ? 'tree' : 'blob'} ${e.sha}\t${p}\n`);
+      }
+    };
+    walk(sha, '');
+  },
+
+  'hash-object'(args) {
+    const { flags, rest } = parse(args, { bool: ['w', 'stdin'], value: ['t'] });
+    const r = flags.w ? repo() : null;
+    const inputs = flags.stdin ? [fs.readFileSync(0)] : rest.map((f) => fs.readFileSync(f));
+    for (const data of inputs) {
+      const type = flags.t ?? 'blob';
+      out(`${r ? r.store.write(type, data) : hashObject(type, data)}\n`);
+    }
+  },
+
+  'write-tree'() { const r = repo(); out(`${r.writeTreeFromMap(r.indexMap())}\n`); },
+
+  'rev-parse'(args) {
+    const { flags, rest } = parse(args, { bool: ['show-toplevel', 'git-dir', 'abbrev-ref', 'short'] });
+    const r = repo();
+    if (flags['show-toplevel']) { out(`${r.root}\n`); return; }
+    if (flags['git-dir']) { out('.git\n'); return; }
+    for (const spec of rest) {
+      if (flags['abbrev-ref']) { const h = r.head(); out(`${spec === 'HEAD' && h.branch ? h.branch : spec}\n`); continue; }
+      const sha = r.resolve(spec) ?? die(`unknown revision: ${spec}`);
+      out(`${flags.short ? short(sha) : sha}\n`);
+    }
+  },
