@@ -136,3 +136,63 @@ function changes(base, other) {
   }
   return out;
 }
+
+const withEol = (lines) => (lines.length && !lines[lines.length - 1].endsWith('\n')
+  ? [...lines.slice(0, -1), `${lines[lines.length - 1]}\n`] : lines);
+
+const same = (x, y) => x.length === y.length && x.every((l, n) => l === y[n]);
+
+/** Split a conflict into finer ones around lines both sides share (git's "zealous" refinement). */
+function refine(mine, theirs) {
+  if (!mine.length || !theirs.length) return [{ t: 'conflict', mine, theirs }];
+  const out = [];
+  let m = [], t = [], common = [];
+  const flush = () => {
+    if (m.length || t.length) { out.push({ t: 'text', lines: common }, { t: 'conflict', mine: m, theirs: t }); common = []; m = []; t = []; }
+  };
+  for (const e of diffEdits(mine, theirs)) {
+    if (e.op === '=') { if (m.length || t.length) flush(); common.push(mine[e.a]); }
+    else if (e.op === '-') m.push(mine[e.a]);
+    else t.push(theirs[e.b]);
+  }
+  flush();
+  out.push({ t: 'text', lines: common });
+  return out;
+}
+
+/**
+ * diff3: apply both sides' changes to `base`. Overlapping or touching changes that differ are conflicts.
+ * Like git (xdiff "zealous" level): conflicts are refined around shared lines, then conflicts separated by
+ * three or fewer unchanged lines are fused into one.
+ */
+export function merge3(base, ours, theirs, labels = {}) {
+  const lo = labels.ours ?? 'ours', lt = labels.theirs ?? 'theirs';
+  const co = changes(base, ours), ct = changes(base, theirs);
+  const region = (side, s, e) => {
+    const lines = [];
+    let p = s;
+    for (const c of side) { lines.push(...base.slice(p, c.s), ...c.lines); p = c.e; }
+    lines.push(...base.slice(p, e));
+    return lines;
+  };
+  let seq = [];                       // alternating plain text and entries (clean | conflict)
+  let pos = 0, i = 0, j = 0;
+  while (i < co.length || j < ct.length) {
+    const pickOurs = j >= ct.length || (i < co.length && co[i].s <= ct[j].s);
+    let s = pickOurs ? co[i].s : ct[j].s;
+    let e = pickOurs ? co[i].e : ct[j].e;
+    const mo = [], mt = [];
+    if (pickOurs) mo.push(co[i++]); else mt.push(ct[j++]);
+    for (let grew = true; grew;) {    // absorb every change that overlaps or touches the cluster
+      grew = false;
+      while (i < co.length && co[i].s <= e) { e = Math.max(e, co[i].e); mo.push(co[i++]); grew = true; }
+      while (j < ct.length && ct[j].s <= e) { e = Math.max(e, ct[j].e); mt.push(ct[j++]); grew = true; }
+    }
+    seq.push({ t: 'text', lines: base.slice(pos, s) });
+    pos = e;
+    const baseR = base.slice(s, e), mine = region(mo, s, e), other = region(mt, s, e);
+    if (!mt.length || same(mine, other) || same(other, baseR)) seq.push({ t: 'clean', lines: mine });
+    else if (!mo.length || same(mine, baseR)) seq.push({ t: 'clean', lines: other });
+    else seq.push(...refine(mine, other));
+  }
+  seq.push({ t: 'text', lines: base.slice(pos) });
