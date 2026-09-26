@@ -261,3 +261,73 @@ const COMMANDS = {
       err(`Note: switching to '${target}'.\n\nYou are in 'detached HEAD' state. Create a branch to keep your work: twig checkout -b <name>\n\nHEAD is now at ${short(sha)} ${subject(r.readCommit(sha))}`);
     }
   },
+
+  merge(args) {
+    const { flags, rest } = parse(args, { bool: ['abort'], value: ['m', 'message'], alias: { m: 'message' } });
+    const r = repo();
+    if (flags.abort) { r.abortMerge(); err('Merge aborted.'); return; }
+    if (!rest[0]) die('specify a branch or commit to merge');
+    const res = r.merge(rest[0], { message: flags.message });
+    if (res.kind === 'uptodate') out('Already up to date.\n');
+    else if (res.kind === 'ff') out(`Updating ${short(res.from)}..${short(res.to)}\nFast-forward\n`);
+    else if (res.kind === 'merged') out(`Merge made by the 'twig' strategy. ${short(res.sha)}\n`);
+    else {
+      for (const c of res.conflicts) out(`CONFLICT (${c.kind}): Merge conflict in ${c.path}\n`);
+      out('Automatic merge failed; fix conflicts and then commit the result.\n');
+      process.exitCode = 1;
+    }
+  },
+
+  reset(args) {
+    const { flags, rest, after } = parse(args, { bool: ['soft', 'mixed', 'hard'] });
+    const r = repo();
+    const first = rest[0];
+    const isRev = first && !args.includes('--') && r.resolve(first);
+    if (after.length || (first && !isRev)) { // unstage paths
+      const paths = after.length ? after : rest;
+      const head = r.headMap();
+      const idx = r.readIndex();
+      for (const p of paths) {
+        const rel = path.relative(r.root, path.resolve(process.cwd(), p)).split(path.sep).join('/');
+        for (const e of idx.entries()) if (e.path === rel || e.path.startsWith(`${rel}/`)) idx.removePath(e.path);
+        for (const [hp, v] of head) {
+          if (hp === rel || hp.startsWith(`${rel}/`)) idx.set({ path: hp, sha: v.sha, stage: 0, mode: parseInt(v.mode, 8) });
+        }
+      }
+      r.writeIndex(idx);
+      return;
+    }
+    const target = r.resolveCommit(rest[0] ?? 'HEAD');
+    const map = r.commitMap(target);
+    if (flags.hard) r.forceTo(map);
+    else if (!flags.soft) {
+      const idx = r.readIndex();
+      for (const e of idx.entries()) idx.removePath(e.path);
+      for (const [p, v] of map) idx.set({ path: p, sha: v.sha, stage: 0, mode: parseInt(v.mode, 8) });
+      r.writeIndex(idx);
+    }
+    r.moveHead(target);
+    if (flags.hard) out(`HEAD is now at ${short(target)} ${subject(r.readCommit(target))}\n`);
+  },
+
+  tag(args) {
+    const { flags, rest } = parse(args, { bool: ['d'] });
+    const r = repo();
+    if (flags.d) { for (const t of rest) { r.readRef(`refs/tags/${t}`) ?? die(`tag '${t}' not found`); r.deleteRef(`refs/tags/${t}`); out(`Deleted tag '${t}'\n`); } return; }
+    if (!rest.length) { for (const ref of r.listRefs('refs/tags/').keys()) out(`${ref.slice(10)}\n`); return; }
+    if (r.readRef(`refs/tags/${rest[0]}`)) die(`tag '${rest[0]}' already exists`);
+    r.updateRef(`refs/tags/${rest[0]}`, r.resolveCommit(rest[1] ?? 'HEAD'));
+  },
+
+  'cat-file'(args) {
+    const { flags, rest } = parse(args, { bool: ['t', 's', 'p', 'e'] });
+    const r = repo();
+    const sha = r.resolve(rest[0] ?? die('usage: twig cat-file (-t|-s|-p|-e) <object>'));
+    if (!sha || !r.store.has(sha)) { if (flags.e) { process.exitCode = 1; return; } die(`not a valid object name ${rest[0]}`); }
+    const o = r.store.read(sha);
+    if (flags.e) return;
+    if (flags.t) out(`${o.type}\n`);
+    else if (flags.s) out(`${o.data.length}\n`);
+    else if (o.type === 'tree') for (const e of parseTree(o.data)) out(`${e.mode.padStart(6, '0')} ${e.mode === MODE_TREE ? 'tree' : 'blob'} ${e.sha}\t${e.name}\n`);
+    else process.stdout.write(o.data);
+  },
