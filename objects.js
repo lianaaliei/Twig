@@ -47,3 +47,44 @@ export class ObjectStore {
     if (data.length !== Number(len)) throw new TwigError(`object ${sha} is corrupt (bad length)`);
     return { type, data };
   }
+
+  readAs(sha, expected) {
+    const o = this.read(sha);
+    if (o.type !== expected) throw new TwigError(`object ${sha} is a ${o.type}, not a ${expected}`);
+    return o.data;
+  }
+
+  /** Expand an abbreviated SHA (>= 4 hex digits) to the full 40 characters. */
+  expand(prefix) {
+    if (/^[0-9a-f]{40}$/.test(prefix)) return prefix;
+    if (!/^[0-9a-f]{4,39}$/.test(prefix)) return null;
+    const dir = path.join(this.dir, prefix.slice(0, 2));
+    if (!fs.existsSync(dir)) return null;
+    const hits = fs.readdirSync(dir).filter((f) => !f.includes('.') && f.startsWith(prefix.slice(2)));
+    if (hits.length > 1) throw new TwigError(`short SHA ${prefix} is ambiguous`);
+    return hits.length ? prefix.slice(0, 2) + hits[0] : null;
+  }
+}
+
+// ── trees ──
+export const MODE_TREE = '40000';
+
+/** Git sorts tree entries as if directory names ended in '/'. */
+export function encodeTree(entries) {
+  const key = (e) => (e.mode === MODE_TREE ? `${e.name}/` : e.name);
+  const sorted = [...entries].sort((a, b) => comparePaths(key(a), key(b)));
+  return Buffer.concat(sorted.map((e) =>
+    Buffer.concat([Buffer.from(`${e.mode} ${e.name}\0`), Buffer.from(e.sha, 'hex')])));
+}
+
+export function parseTree(buf) {
+  const out = [];
+  for (let p = 0; p < buf.length;) {
+    const sp = buf.indexOf(0x20, p);
+    const nul = buf.indexOf(0, sp);
+    out.push({ mode: buf.subarray(p, sp).toString(), name: buf.subarray(sp + 1, nul).toString(),
+      sha: buf.subarray(nul + 1, nul + 21).toString('hex') });
+    p = nul + 21;
+  }
+  return out;
+}
