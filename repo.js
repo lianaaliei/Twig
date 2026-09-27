@@ -177,3 +177,114 @@ export class Repo {
     if (!c) { c = { sha, ...parseCommit(this.store.readAs(sha, 'commit')) }; this.commitCache.set(sha, c); }
     return c;
   }
+
+  /** Follow annotated tags down to the commit. */
+  peel(sha) {
+    for (let i = 0; i < 8; i++) {
+      const o = this.store.read(sha);
+      if (o.type === 'commit') return sha;
+      if (o.type !== 'tag') die(`${sha} is a ${o.type}, not a commit`);
+      sha = /^object ([0-9a-f]{40})/m.exec(o.data.toString()).at(1);
+    }
+    return die('tag chain too deep');
+  }
+
+  /** Resolve names like HEAD, main, v1, a1b2c3d, HEAD~2, main^2 to an object id (or null). */
+  resolve(spec) {
+    const m = /^(.*?)((?:[~^]\d*)*)$/.exec(spec);
+    let base = m[1] || 'HEAD';
+    let sha = null;
+    if (base === 'HEAD') sha = this.head().sha;
+    else {
+      for (const cand of [base, `refs/${base}`, `refs/tags/${base}`, `refs/heads/${base}`, `refs/remotes/${base}`]) {
+        sha = this.readRef(cand);
+        if (sha) break;
+      }
+      if (!sha) sha = this.store.expand(base.toLowerCase());
+    }
+    if (!sha) return null;
+    for (const [, op, n] of m[2].matchAll(/([~^])(\d*)/g)) {
+      const commit = this.readCommit(this.peel(sha));
+      const k = n === '' ? 1 : Number(n);
+      if (op === '~') {
+        for (let i = 0; i < k; i++) {
+          const c = this.readCommit(this.peel(sha));
+          if (!c.parents.length) return null;
+          sha = c.parents[0];
+        }
+      } else if (k === 0) sha = commit.sha;
+      else if (!commit.parents[k - 1]) return null;
+      else sha = commit.parents[k - 1];
+    }
+    return sha;
+  }
+
+  resolveCommit(spec) {
+    const sha = this.resolve(spec);
+    if (!sha) die(`ambiguous argument '${spec}': unknown revision`);
+    return this.peel(sha);
+  }
+
+  ancestors(sha, memo = new Map()) {
+    if (memo.has(sha)) return memo.get(sha);
+    const seen = new Set();
+    const stack = [sha];
+    while (stack.length) {
+      const c = stack.pop();
+      if (seen.has(c)) continue;
+      seen.add(c);
+      stack.push(...this.readCommit(c).parents);
+    }
+    memo.set(sha, seen);
+    return seen;
+  }
+
+  mergeBase(a, b) {
+    const memo = new Map();
+    const ofA = this.ancestors(a, memo);
+    const common = [];
+    const seen = new Set();
+    const queue = [b];
+    while (queue.length) {
+      const c = queue.shift();
+      if (seen.has(c)) continue;
+      seen.add(c);
+      if (ofA.has(c)) { common.push(c); continue; }
+      queue.push(...this.readCommit(c).parents);
+    }
+    return common.find((c) => !common.some((o) => o !== c && this.ancestors(o, memo).has(c))) ?? null;
+  }
+
+  /** Commits reachable from `starts`, newest first (git's default date order). */
+  walkCommits(starts) {
+    const out = [], seen = new Set(), queue = [];
+    let seq = 0;
+    const push = (sha) => { if (!seen.has(sha)) { seen.add(sha); queue.push({ sha, n: seq++ }); } };
+    starts.forEach(push);
+    while (queue.length) {
+      let best = 0;
+      for (let i = 1; i < queue.length; i++) {
+        const a = this.readCommit(queue[i].sha).committer.time, b = this.readCommit(queue[best].sha).committer.time;
+        if (a > b || (a === b && queue[i].n < queue[best].n)) best = i;
+      }
+      const { sha } = queue.splice(best, 1)[0];
+      const c = this.readCommit(sha);
+      out.push(c);
+      c.parents.forEach(push);
+    }
+    return out;
+  }
+
+  // ───────────────────────────── trees ─────────────────────────────
+  /** Flatten a tree into Map(path -> {mode, sha}) (files and symlinks only). */
+  treeMap(treeSha, prefix = '', out = new Map()) {
+    if (!treeSha) return out;
+    for (const e of parseTree(this.store.readAs(treeSha, 'tree'))) {
+      const p = prefix ? `${prefix}/${e.name}` : e.name;
+      if (e.mode === MODE_TREE) this.treeMap(e.sha, p, out); else out.set(p, { mode: e.mode, sha: e.sha });
+    }
+    return out;
+  }
+
+  commitMap(commitSha) { return commitSha ? this.treeMap(this.readCommit(commitSha).tree) : new Map(); }
+  headMap() { return this.commitMap(this.head().sha); }
