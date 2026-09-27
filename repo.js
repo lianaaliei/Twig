@@ -123,3 +123,57 @@ export class Repo {
     }
     return this.packedRefs().get(name) ?? null;
   }
+
+  head() {
+    const raw = fs.readFileSync(path.join(this.gitDir, 'HEAD'), 'utf8').trim();
+    if (raw.startsWith('ref: ')) {
+      const ref = raw.slice(5);
+      return { ref, branch: ref.startsWith('refs/heads/') ? ref.slice(11) : null, sha: this.readRef(ref) };
+    }
+    return { ref: null, branch: null, sha: raw };
+  }
+
+  updateRef(name, sha) {
+    const f = path.join(this.gitDir, name);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    atomicWrite(f, `${sha}\n`);
+  }
+
+  deleteRef(name) {
+    fs.rmSync(path.join(this.gitDir, name), { force: true });
+    const packed = path.join(this.gitDir, 'packed-refs');
+    if (fs.existsSync(packed)) {
+      const kept = fs.readFileSync(packed, 'utf8').split('\n').filter((l) => !l.endsWith(` ${name}`));
+      fs.writeFileSync(packed, kept.join('\n'));
+    }
+  }
+
+  moveHead(sha) {
+    const h = this.head();
+    if (h.ref) this.updateRef(h.ref, sha); else atomicWrite(path.join(this.gitDir, 'HEAD'), `${sha}\n`);
+  }
+
+  setHeadBranch(branch) { atomicWrite(path.join(this.gitDir, 'HEAD'), `ref: refs/heads/${branch}\n`); }
+
+  listRefs(prefix) {
+    const out = new Map();
+    const walk = (rel) => {
+      const dir = path.join(this.gitDir, rel);
+      if (!fs.existsSync(dir)) return;
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const r = `${rel}/${e.name}`;
+        if (e.isDirectory()) walk(r);
+        else if (!e.name.endsWith('.tmp') && !e.name.endsWith('.lock')) out.set(r, fs.readFileSync(path.join(this.gitDir, r), 'utf8').trim());
+      }
+    };
+    walk(prefix.replace(/\/$/, ''));
+    for (const [k, v] of this.packedRefs()) if (k.startsWith(prefix) && !out.has(k)) out.set(k, v);
+    return new Map([...out].sort((a, b) => comparePaths(a[0], b[0])));
+  }
+
+  // ───────────────────────── revisions & commits ─────────────────────────
+  readCommit(sha) {
+    let c = this.commitCache.get(sha);
+    if (!c) { c = { sha, ...parseCommit(this.store.readAs(sha, 'commit')) }; this.commitCache.set(sha, c); }
+    return c;
+  }
