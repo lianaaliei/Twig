@@ -64,3 +64,62 @@ export class Repo {
     }
     return map;
   }
+
+  setConfig(key, value) {
+    const m = /^([^.]+)(?:\.(.+))?\.([^.]+)$/.exec(key);
+    if (!m) die(`invalid key: ${key}`);
+    const [, sec, sub, name] = m;
+    const header = sub ? `[${sec} "${sub}"]` : `[${sec}]`;
+    const file = path.join(this.gitDir, 'config');
+    const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n') : [];
+    if (lines[lines.length - 1] === '') lines.pop();
+    const norm = (l) => l.trim().toLowerCase();
+    let start = lines.findIndex((l) => norm(l) === header.toLowerCase());
+    if (start === -1) { lines.push(header, `\t${name} = ${value}`); } else {
+      let end = start + 1;
+      while (end < lines.length && !lines[end].trim().startsWith('[')) end++;
+      const at = lines.slice(start + 1, end).findIndex((l) => new RegExp(`^\\s*${name}\\s*=`, 'i').test(l));
+      if (at >= 0) lines[start + 1 + at] = `\t${name} = ${value}`; else lines.splice(end, 0, `\t${name} = ${value}`);
+    }
+    fs.writeFileSync(file, `${lines.join('\n')}\n`);
+  }
+
+  identity(kind) {
+    const env = process.env, up = kind.toUpperCase(), cfg = this.config();
+    const name = env[`GIT_${up}_NAME`] ?? cfg.get('user.name');
+    const email = env[`GIT_${up}_EMAIL`] ?? cfg.get('user.email');
+    if (!name || !email) die('unable to determine your identity: run\n  twig config user.name "Your Name"\n  twig config user.email you@example.com');
+    let time = Math.floor(Date.now() / 1000);
+    const off = -new Date().getTimezoneOffset();
+    let tz = `${off < 0 ? '-' : '+'}${String(Math.floor(Math.abs(off) / 60)).padStart(2, '0')}${String(Math.abs(off) % 60).padStart(2, '0')}`;
+    const raw = env[`GIT_${up}_DATE`];
+    if (raw) {
+      const d = /^@?(\d+)(?: ([+-]\d{4}))?$/.exec(raw);
+      if (!d) die(`unsupported ${`GIT_${up}_DATE`} (use "<unix-seconds> <+hhmm>")`);
+      time = Number(d[1]);
+      if (d[2]) tz = d[2];
+    }
+    return { name, email, time, tz };
+  }
+
+  // ───────────────────────────── refs ─────────────────────────────
+  packedRefs() {
+    const f = path.join(this.gitDir, 'packed-refs');
+    const map = new Map();
+    if (!fs.existsSync(f)) return map;
+    for (const line of fs.readFileSync(f, 'utf8').split('\n')) {
+      const m = /^([0-9a-f]{40}) (\S+)$/.exec(line);
+      if (m) map.set(m[2], m[1]);
+    }
+    return map;
+  }
+
+  readRef(name, depth = 0) {
+    if (depth > 8) die(`symbolic ref loop at ${name}`);
+    const f = path.join(this.gitDir, name);
+    if (fs.existsSync(f) && fs.statSync(f).isFile()) {
+      const raw = fs.readFileSync(f, 'utf8').trim();
+      return raw.startsWith('ref: ') ? this.readRef(raw.slice(5), depth + 1) : raw;
+    }
+    return this.packedRefs().get(name) ?? null;
+  }
