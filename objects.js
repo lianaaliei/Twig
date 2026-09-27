@@ -88,3 +88,35 @@ export function parseTree(buf) {
   }
   return out;
 }
+
+// ── commits ──
+const PERSON = /^(.*) <(.*)> (\d+) ([+-]\d{4})$/;
+
+export function parsePerson(line) {
+  const m = PERSON.exec(line);
+  if (!m) throw new TwigError(`malformed identity line: ${line}`);
+  return { name: m[1], email: m[2], time: Number(m[3]), tz: m[4] };
+}
+export const formatPerson = (p) => `${p.name} <${p.email}> ${p.time} ${p.tz}`;
+
+export function parseCommit(buf) {
+  const text = buf.toString('utf8');
+  const split = text.indexOf('\n\n');
+  const head = split === -1 ? text : text.slice(0, split);
+  const c = { tree: null, parents: [], author: null, committer: null, message: split === -1 ? '' : text.slice(split + 2) };
+  for (const line of head.split('\n')) {
+    const sp = line.indexOf(' ');
+    const key = line.slice(0, sp), val = line.slice(sp + 1);
+    if (key === 'tree') c.tree = val;
+    else if (key === 'parent') c.parents.push(val);
+    else if (key === 'author') c.author = parsePerson(val);
+    else if (key === 'committer') c.committer = parsePerson(val);
+  }
+  return c;
+}
+
+export function encodeCommit({ tree, parents, author, committer, message }) {
+  const lines = [`tree ${tree}`, ...parents.map((p) => `parent ${p}`),
+    `author ${formatPerson(author)}`, `committer ${formatPerson(committer)}`, '', message];
+  return Buffer.from(lines.join('\n'));
+}
