@@ -581,3 +581,59 @@ export class Repo {
       idx.set(this.statEntry(p, n.sha));
     }
   }
+
+  writeBlobTo(rel, { mode, sha }) {
+    const target = this.abs(rel);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.rmSync(target, { force: true, recursive: true });
+    const data = this.store.readAs(sha, 'blob');
+    if (mode === MODE_LINK) fs.symlinkSync(data.toString(), target);
+    else { fs.writeFileSync(target, data); fs.chmodSync(target, mode === MODE_EXEC ? 0o755 : 0o644); }
+  }
+
+  /** `reset --hard` semantics: discard everything and make the tree equal `newMap`. */
+  forceTo(newMap) {
+    const idx = this.readIndex();
+    const have = new Set([...idx.entries().map((e) => e.path)]);
+    const next = new Index();
+    for (const p of have) if (!newMap.has(p)) { fs.rmSync(this.abs(p), { force: true }); this.pruneDirs(path.dirname(p)); }
+    for (const [p, n] of newMap) {
+      let same = false;
+      try { same = sha1OfBlob(this.readWorkFile(p)) === n.sha && modeOfStat(fs.lstatSync(this.abs(p))).toString(8) === n.mode; } catch { /* missing */ }
+      if (!same) this.writeBlobTo(p, n);
+      next.set(this.statEntry(p, n.sha));
+    }
+    this.writeIndex(next);
+  }
+
+  // ───────────────────────────── merge ─────────────────────────────
+  /** Three-way tree merge. Returns clean results and a list of conflicts. */
+  mergeTrees(base, ours, theirs, labels) {
+    const result = new Map(), conflicts = [];
+    for (const p of [...new Set([...base.keys(), ...ours.keys(), ...theirs.keys()])].sort(comparePaths)) {
+      const b = base.get(p), o = ours.get(p), t = theirs.get(p);
+      if (eqEntry(o, t)) { if (o) result.set(p, o); } else if (eqEntry(b, o)) { if (t) result.set(p, t); } else if (eqEntry(b, t)) { if (o) result.set(p, o); } else if (o && t) {
+        const blobs = [b, o, t].map((x) => (x ? this.store.readAs(x.sha, 'blob') : Buffer.alloc(0)));
+        const textual = blobs.every((x) => !isBinary(x)) && o.mode !== MODE_LINK && t.mode !== MODE_LINK;
+        const mode = b && o.mode === b.mode ? t.mode : o.mode;
+        if (textual) {
+          const m = merge3(splitLines(toBin(blobs[0])), splitLines(toBin(blobs[1])), splitLines(toBin(blobs[2])), labels);
+          const content = fromBin(m.lines.join(''));
+          if (!m.conflicts) result.set(p, { mode, sha: this.store.write('blob', content) });
+          else conflicts.push({ path: p, kind: 'content', stages: [b, o, t], content, mode });
+        } else conflicts.push({ path: p, kind: 'binary', stages: [b, o, t], content: blobs[1], mode: o.mode });
+      } else {
+        const keep = o ?? t;
+        conflicts.push({ path: p, kind: o ? 'modify/delete (deleted by them)' : 'modify/delete (deleted by us)', stages: [b, o, t],
+          content: this.store.readAs(keep.sha, 'blob'), mode: keep.mode });
+      }
+    }
+    return { result, conflicts };
+  }
+
+  merge(spec, { message } = {}) {
+    const head = this.head();
+    if (!head.sha) die('cannot merge: HEAD does not point to a commit yet');
+    if (fs.existsSync(path.join(this.gitDir, 'MERGE_HEAD'))) die('you have not concluded your previous merge (MERGE_HEAD exists). Resolve and commit, or run `twig merge --abort`');
+    const theirsSha = this.resolveCommit(spec);
+    if (!this.isClean()) die('your local changes would be overwritten by merge. Commit or stash them first.');
