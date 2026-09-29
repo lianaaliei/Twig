@@ -353,3 +353,73 @@ export class Repo {
     idx.removePath(rel);
     idx.set(this.entryFor(rel, sha, st));
   }
+
+  loadIgnore() { return IgnoreStack.load(this.root); }
+
+  /** True if `rel`, or any directory above it, is ignored (git ignores everything inside an ignored directory). */
+  isIgnoredPath(rel, isDir = false) {
+    const parts = rel.split('/');
+    let ign = this.loadIgnore();
+    for (let i = 1; i <= parts.length; i++) {
+      ign = ign.enter(this.root, parts.slice(0, i - 1).join('/'));
+      if (ign.ignored(parts.slice(0, i).join('/'), i < parts.length || isDir)) return true;
+    }
+    return false;
+  }
+
+  /** Ignore rules in force when starting a walk at `rel` (rules of every ancestor directory). */
+  ignoreAbove(rel) {
+    const parts = rel ? rel.split('/') : [];
+    let ign = this.loadIgnore();
+    for (let i = 1; i < parts.length; i++) ign = ign.enter(this.root, parts.slice(0, i).join('/'));
+    return ign;
+  }
+
+  /** All non-ignored working-tree files below `rel` (a file or directory). */
+  workFiles(rel = '') {
+    const out = [];
+    const walk = (dirRel, ign) => {
+      const here = ign.enter(this.root, dirRel);
+      for (const e of fs.readdirSync(this.abs(dirRel), { withFileTypes: true })) {
+        if (e.name === '.git') continue;
+        const r = dirRel ? `${dirRel}/${e.name}` : e.name;
+        const isDir = e.isDirectory();
+        if (here.ignored(r, isDir)) continue;
+        if (isDir) walk(r, here); else out.push(r);
+      }
+    };
+    const st = rel ? fs.lstatSync(this.abs(rel)) : null;
+    if (st && !st.isDirectory()) return [rel];
+    walk(rel, this.ignoreAbove(rel));
+    return out.sort(comparePaths);
+  }
+
+  untracked(idx) {
+    const tracked = new Set(idx.entries().map((e) => e.path));
+    const trackedDirs = new Set();
+    for (const p of tracked) for (let i = p.indexOf('/'); i !== -1; i = p.indexOf('/', i + 1)) trackedDirs.add(p.slice(0, i));
+    const out = [];
+    const hasFile = (dirRel, ign) => {
+      const here = ign.enter(this.root, dirRel);
+      return fs.readdirSync(this.abs(dirRel), { withFileTypes: true }).some((e) => {
+        if (e.name === '.git') return false;
+        const r = `${dirRel}/${e.name}`;
+        if (here.ignored(r, e.isDirectory())) return false;
+        return e.isDirectory() ? hasFile(r, here) : true;
+      });
+    };
+    const visit = (dirRel, ign) => {
+      const here = ign.enter(this.root, dirRel);
+      for (const e of fs.readdirSync(this.abs(dirRel), { withFileTypes: true })) {
+        if (e.name === '.git') continue;
+        const r = dirRel ? `${dirRel}/${e.name}` : e.name;
+        const isDir = e.isDirectory();
+        if (here.ignored(r, isDir)) continue;
+        if (isDir) {
+          if (trackedDirs.has(r)) visit(r, here); else if (hasFile(r, here)) out.push(`${r}/`);
+        } else if (!tracked.has(r)) out.push(r);
+      }
+    };
+    visit('', this.loadIgnore());
+    return out.sort(comparePaths);
+  }
