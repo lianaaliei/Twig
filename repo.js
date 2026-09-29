@@ -288,3 +288,68 @@ export class Repo {
 
   commitMap(commitSha) { return commitSha ? this.treeMap(this.readCommit(commitSha).tree) : new Map(); }
   headMap() { return this.commitMap(this.head().sha); }
+
+  indexMap(idx = this.readIndex()) {
+    return new Map(idx.stage0().map((e) => [e.path, { mode: e.mode.toString(8), sha: e.sha }]));
+  }
+
+  writeTreeFromMap(map) {
+    const root = { files: [], dirs: new Map() };
+    for (const [p, v] of map) {
+      const parts = p.split('/');
+      let node = root;
+      for (const d of parts.slice(0, -1)) {
+        if (!node.dirs.has(d)) node.dirs.set(d, { files: [], dirs: new Map() });
+        node = node.dirs.get(d);
+      }
+      node.files.push({ mode: v.mode, name: parts.at(-1), sha: v.sha });
+    }
+    const write = (node) => this.store.write('tree', encodeTree([
+      ...node.files,
+      ...[...node.dirs].map(([name, child]) => ({ mode: MODE_TREE, name, sha: write(child) })),
+    ]));
+    return write(root);
+  }
+
+  // ───────────────────────────── index & worktree ─────────────────────────────
+  indexPath() { return path.join(this.gitDir, 'index'); }
+
+  readIndex() {
+    const f = this.indexPath();
+    this.indexMtimeSec = fs.existsSync(f) ? Math.floor(fs.statSync(f).mtimeMs / 1000) : 0;
+    return Index.read(f);
+  }
+
+  writeIndex(idx) { idx.write(this.indexPath()); }
+
+  readWorkFile(rel, st = fs.lstatSync(this.abs(rel))) {
+    return st.isSymbolicLink() ? Buffer.from(fs.readlinkSync(this.abs(rel))) : fs.readFileSync(this.abs(rel));
+  }
+
+  entryFor(rel, sha, st) { return { path: rel, sha, stage: 0, mode: modeOfStat(st), ...statFields(st) }; }
+
+  /** Fresh stat info for a path whose content we just wrote or hashed. */
+  statEntry(rel, sha) { return this.entryFor(rel, sha, fs.lstatSync(this.abs(rel), { bigint: true })); }
+
+  /** null if the file matches its index entry, else 'modified' | 'deleted'. */
+  workState(e) {
+    let st;
+    try { st = fs.lstatSync(this.abs(e.path), { bigint: true }); } catch { return 'deleted'; }
+    if (!st.isFile() && !st.isSymbolicLink()) return 'deleted';
+    if (modeOfStat(st) !== e.mode) return 'modified';
+    const f = statFields(st);
+    const racy = e.mtimeSec >= (this.indexMtimeSec ?? 0);
+    if (!racy && f.size === e.size && f.mtimeSec === e.mtimeSec && f.mtimeNsec === e.mtimeNsec) return null;
+    return sha1OfBlob(this.readWorkFile(e.path)) === e.sha ? null : 'modified';
+  }
+
+  /** Stage a working-tree file. */
+  stageFile(idx, rel) {
+    const st = fs.lstatSync(this.abs(rel), { bigint: true });
+    const sha = this.store.write('blob', this.readWorkFile(rel));
+    const parts = rel.split('/');
+    for (let i = 1; i < parts.length; i++) idx.removePath(parts.slice(0, i).join('/')); // a file replaces a dir/file clash
+    for (const e of idx.entries()) if (e.path.startsWith(`${rel}/`)) idx.removePath(e.path);
+    idx.removePath(rel);
+    idx.set(this.entryFor(rel, sha, st));
+  }
