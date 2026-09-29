@@ -637,3 +637,61 @@ export class Repo {
     if (fs.existsSync(path.join(this.gitDir, 'MERGE_HEAD'))) die('you have not concluded your previous merge (MERGE_HEAD exists). Resolve and commit, or run `twig merge --abort`');
     const theirsSha = this.resolveCommit(spec);
     if (!this.isClean()) die('your local changes would be overwritten by merge. Commit or stash them first.');
+    const ours = head.sha;
+    const base = this.mergeBase(ours, theirsSha);
+    if (theirsSha === ours || base === theirsSha) return { kind: 'uptodate' };
+    const oursMap = this.commitMap(ours), theirsMap = this.commitMap(theirsSha);
+    if (base === ours) {
+      this.transition(oursMap, theirsMap, 'merge');
+      this.moveHead(theirsSha);
+      return { kind: 'ff', from: ours, to: theirsSha };
+    }
+    const label = this.resolve(`refs/heads/${spec}`) ? `branch '${spec}'` : `commit '${spec}'`;
+    const msg = message ?? `Merge ${label}${head.branch && head.branch !== 'main' && head.branch !== 'master' ? ` into ${head.branch}` : ''}\n`;
+    const { result, conflicts } = this.mergeTrees(this.commitMap(base), oursMap, theirsMap, { ours: 'HEAD', theirs: spec });
+    const finalPaths = new Map(result);
+    for (const c of conflicts) finalPaths.set(c.path, { mode: c.mode, sha: this.store.write('blob', c.content) });
+    checkNoDirFileClash(finalPaths);
+    for (const c of conflicts) if (!oursMap.has(c.path) && fs.existsSync(this.abs(c.path))) die(`untracked file in the way: ${c.path}`);
+    // apply the clean part exactly like a checkout (also guards against clobbering untracked files)
+    const target = new Map(result);
+    this.transition(oursMap, target, 'merge');
+    if (conflicts.length) {
+      const idx = this.readIndex();
+      for (const c of conflicts) {
+        idx.removePath(c.path);
+        c.stages.forEach((s, i) => { if (s) idx.set({ path: c.path, sha: s.sha, stage: i + 1, mode: parseInt(s.mode, 8) }); });
+        fs.mkdirSync(path.dirname(this.abs(c.path)), { recursive: true });
+        fs.writeFileSync(this.abs(c.path), c.content);
+      }
+      this.writeIndex(idx);
+      atomicWrite(path.join(this.gitDir, 'MERGE_HEAD'), `${theirsSha}\n`);
+      atomicWrite(path.join(this.gitDir, 'MERGE_MSG'), msg);
+      return { kind: 'conflict', conflicts };
+    }
+    const tree = this.writeTreeFromMap(result);
+    const sha = this.createCommit(tree, [ours, theirsSha], msg);
+    this.moveHead(sha);
+    return { kind: 'merged', sha };
+  }
+
+  abortMerge() {
+    if (!fs.existsSync(path.join(this.gitDir, 'MERGE_HEAD'))) die('there is no merge to abort (MERGE_HEAD missing)');
+    this.forceTo(this.headMap());
+    fs.rmSync(path.join(this.gitDir, 'MERGE_HEAD'), { force: true });
+    fs.rmSync(path.join(this.gitDir, 'MERGE_MSG'), { force: true });
+  }
+}
+
+const isLink = (p) => { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } };
+
+const sha1OfBlob = (buf) => hashObject('blob', buf);
+
+function checkNoDirFileClash(map) {
+  const paths = new Set(map.keys());
+  for (const p of paths) {
+    for (let i = p.indexOf('/'); i !== -1; i = p.indexOf('/', i + 1)) {
+      if (paths.has(p.slice(0, i))) die(`directory/file conflict: '${p.slice(0, i)}' is a file on one side and a directory on the other`);
+    }
+  }
+}
