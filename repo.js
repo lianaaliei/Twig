@@ -423,3 +423,113 @@ export class Repo {
     visit('', this.loadIgnore());
     return out.sort(comparePaths);
   }
+
+  /** Staged, unstaged, unmerged and untracked changes (what `status` reports). */
+  status() {
+    const idx = this.readIndex();
+    const head = this.headMap();
+    const staged = new Map(), unstaged = new Map(), unmerged = new Map();
+    const stage0 = new Map(idx.stage0().map((e) => [e.path, e]));
+    const conflicted = new Set(idx.conflictedPaths());
+    for (const p of new Set([...head.keys(), ...stage0.keys()])) {
+      if (conflicted.has(p)) continue;
+      const h = head.get(p), i = stage0.get(p);
+      if (!h && i) staged.set(p, 'A');
+      else if (h && !i) staged.set(p, 'D');
+      else if (h.sha !== i.sha || h.mode !== i.mode.toString(8)) staged.set(p, 'M');
+    }
+    for (const e of stage0.values()) {
+      const s = this.workState(e);
+      if (s) unstaged.set(e.path, s === 'deleted' ? 'D' : 'M');
+    }
+    for (const p of conflicted) {
+      const st = new Set([1, 2, 3].filter((s) => idx.get(p, s)));
+      unmerged.set(p, st.has(1) ? (st.has(2) && st.has(3) ? 'UU' : st.has(2) ? 'UD' : 'DU') : 'AA');
+    }
+    return { staged, unstaged, unmerged, untracked: this.untracked(idx) };
+  }
+
+  isClean() {
+    const s = this.status();
+    return !s.staged.size && !s.unstaged.size && !s.unmerged.size;
+  }
+
+  // ───────────────────────────── add / rm ─────────────────────────────
+  add(specs) {
+    const idx = this.readIndex();
+    const ign = this.loadIgnore();
+    const tracked = () => idx.entries().map((e) => e.path);
+    for (const spec of specs) {
+      const rel = path.relative(this.root, path.resolve(spec.cwd, spec.path)).split(path.sep).join('/');
+      if (rel.startsWith('..')) die(`'${spec.path}' is outside the repository`);
+      const exists = fs.existsSync(this.abs(rel)) || (rel && isLink(this.abs(rel)));
+      const prefix = rel ? `${rel}/` : '';
+      if (exists) {
+        const isDir = fs.lstatSync(this.abs(rel || '.')).isDirectory();
+        const underTracked = tracked().some((p) => p === rel || p.startsWith(prefix));
+        if (rel && !underTracked && this.isIgnoredPath(rel, isDir)) die(`The following paths are ignored by one of your .gitignore files:\n${rel}`);
+        const files = this.workFiles(rel).filter((f) => idx.hasPath(f) || !this.isIgnoredPath(f));
+        if (!files.length && !underTracked) die(`pathspec '${spec.path}' did not match any files`);
+        const present = new Set(files);
+        for (const p of tracked()) {
+          if ((!rel || p === rel || p.startsWith(prefix)) && !present.has(p) && !fs.existsSync(this.abs(p)) && !isLink(this.abs(p))) idx.removePath(p);
+        }
+        for (const f of files) this.stageFile(idx, f);
+      } else {
+        const hits = tracked().filter((p) => p === rel || p.startsWith(prefix));
+        if (!hits.length) die(`pathspec '${spec.path}' did not match any files`);
+        hits.forEach((p) => idx.removePath(p));
+      }
+    }
+    this.writeIndex(idx);
+  }
+
+  rm(paths, { cached = false, force = false } = {}) {
+    const idx = this.readIndex();
+    for (const spec of paths) {
+      const rel = path.relative(this.root, path.resolve(spec.cwd, spec.path)).split(path.sep).join('/');
+      const hits = idx.stage0().filter((e) => e.path === rel || e.path.startsWith(`${rel}/`));
+      if (!hits.length) die(`pathspec '${spec.path}' did not match any files`);
+      for (const e of hits) {
+        if (!cached && !force && this.workState(e) === 'modified') die(`'${e.path}' has local modifications\n(use --cached to keep the file, or -f to force removal)`);
+      }
+      for (const e of hits) {
+        idx.removePath(e.path);
+        if (!cached) { fs.rmSync(this.abs(e.path), { force: true }); this.pruneDirs(path.dirname(e.path)); }
+      }
+    }
+    this.writeIndex(idx);
+  }
+
+  pruneDirs(rel) {
+    for (let d = rel; d && d !== '.'; d = path.dirname(d)) {
+      try { fs.rmdirSync(this.abs(d)); } catch { return; }
+    }
+  }
+
+  // ───────────────────────────── commit ─────────────────────────────
+  commit(message, { allowEmpty = false, all = false } = {}) {
+    let idx = this.readIndex();
+    if (idx.hasConflicts()) die(`cannot commit: unresolved conflicts in\n\t${idx.conflictedPaths().join('\n\t')}\n(fix them, then \`twig add\` each file)`);
+    if (all) {
+      for (const e of idx.stage0()) {
+        const s = this.workState(e);
+        if (s === 'deleted') idx.removePath(e.path); else if (s) this.stageFile(idx, e.path);
+      }
+      this.writeIndex(idx);
+    }
+    const head = this.head();
+    const mergeHeadFile = path.join(this.gitDir, 'MERGE_HEAD');
+    const merging = fs.existsSync(mergeHeadFile);
+    const tree = this.writeTreeFromMap(this.indexMap(idx));
+    const parentTree = head.sha ? this.readCommit(head.sha).tree : EMPTY_TREE;
+    if (tree === parentTree && !allowEmpty && !merging) die('nothing to commit (use "twig add" to stage changes)');
+    if (!message && merging) message = fs.readFileSync(path.join(this.gitDir, 'MERGE_MSG'), 'utf8');
+    if (!message) die('empty commit message');
+    const parents = [...(head.sha ? [head.sha] : []), ...(merging ? [fs.readFileSync(mergeHeadFile, 'utf8').trim()] : [])];
+    const sha = this.createCommit(tree, parents, message);
+    this.moveHead(sha);
+    fs.rmSync(mergeHeadFile, { force: true });
+    fs.rmSync(path.join(this.gitDir, 'MERGE_MSG'), { force: true });
+    return { sha, root: !head.sha, branch: head.branch, parents };
+  }
