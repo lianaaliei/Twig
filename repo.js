@@ -533,3 +533,51 @@ export class Repo {
     fs.rmSync(path.join(this.gitDir, 'MERGE_MSG'), { force: true });
     return { sha, root: !head.sha, branch: head.branch, parents };
   }
+
+  createCommit(tree, parents, message) {
+    const text = message.endsWith('\n') ? message : `${message}\n`;
+    return this.store.write('commit', encodeCommit({
+      tree, parents, author: this.identity('author'), committer: this.identity('committer'), message: text,
+    }));
+  }
+
+  // ───────────────────────── moving between trees ─────────────────────────
+  /**
+   * Make the working tree and index match `newMap`, given that they currently match `oldMap`.
+   * Refuses (touching nothing) if that would destroy local changes or untracked files.
+   */
+  transition(oldMap, newMap, action = 'switch branches') {
+    const idx = this.readIndex();
+    if (idx.hasConflicts()) die(`you need to resolve your current index first:\n\t${idx.conflictedPaths().join('\n\t')}`);
+    const changed = [...new Set([...oldMap.keys(), ...newMap.keys()])].filter((p) => !eqEntry(oldMap.get(p), newMap.get(p)));
+    const blocked = [];
+    for (const p of changed) {
+      const ie = idx.get(p);
+      const o = oldMap.get(p);
+      if (ie) {
+        if (!o || ie.sha !== o.sha || ie.mode.toString(8) !== o.mode || this.workState(ie)) blocked.push(p);
+      } else if (o) blocked.push(p);
+      else if (newMap.has(p) && (fs.existsSync(this.abs(p)) || isLink(this.abs(p)))) blocked.push(`${p} (untracked file would be overwritten)`);
+    }
+    if (blocked.length) die(`Your local changes to the following files would be overwritten by ${action}:\n\t${blocked.join('\n\t')}\nPlease commit your changes or stash them first.`);
+    checkNoDirFileClash(newMap);
+    this.materialize(idx, changed, oldMap, newMap);
+    this.writeIndex(idx);
+  }
+
+  /** Write/delete the working files for `changed` paths and refresh their index entries. */
+  materialize(idx, changed, oldMap, newMap) {
+    for (const p of changed) {
+      if (!newMap.has(p)) {
+        fs.rmSync(this.abs(p), { force: true });
+        idx.removePath(p);
+        this.pruneDirs(path.dirname(p));
+      }
+    }
+    for (const p of changed) {
+      const n = newMap.get(p);
+      if (!n) continue;
+      this.writeBlobTo(p, n);
+      idx.set(this.statEntry(p, n.sha));
+    }
+  }
