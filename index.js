@@ -53,3 +53,27 @@ export class Index {
     }
     return idx; // anything between here and the trailing checksum is extensions, safe to ignore
   }
+
+  write(file) {
+    const entries = this.entries();
+    const parts = [Buffer.alloc(12)];
+    parts[0].write('DIRC', 0, 'latin1');
+    parts[0].writeUInt32BE(2, 4);
+    parts[0].writeUInt32BE(entries.length, 8);
+    for (const e of entries) {
+      const name = Buffer.from(e.path);
+      const size = (62 + name.length + 8) & ~7;
+      const b = Buffer.alloc(size);
+      [e.ctimeSec, e.ctimeNsec, e.mtimeSec, e.mtimeNsec, e.dev, e.ino, e.mode, e.uid, e.gid, e.size]
+        .forEach((v, i) => b.writeUInt32BE((v ?? 0) >>> 0, i * 4));
+      b.write(e.sha, 40, 'hex');
+      b.writeUInt16BE((e.stage << 12) | Math.min(name.length, 0xfff), 60);
+      name.copy(b, 62);
+      parts.push(b);
+    }
+    const body = Buffer.concat(parts);
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, Buffer.concat([body, Buffer.from(sha1hex(body), 'hex')]));
+    fs.renameSync(tmp, file);
+  }
+}
