@@ -126,3 +126,73 @@ describe('status matches `git status --porcelain` under random edits', () => {
     assert.equal(compared, 300);
   });
 });
+
+describe('diff output', () => {
+  test('exact text parity on crafted cases', () => {
+    const { t, g } = newPair('diff');
+    const lines = (n, tag = 'line') => Array.from({ length: n }, (_, i) => `${tag} ${i + 1}\n`).join('');
+    for (const d of [t, g]) {
+      write(d, 'big.txt', lines(40)); write(d, 'gone.txt', 'bye\n'); write(d, 'mode.sh', '#!/bin/sh\n');
+      write(d, 'noeol.txt', 'a\nb'); write(d, 'bin.dat', Buffer.from([1, 2, 0, 3]));
+    }
+    twig(t, 'add', '.'); git(g, 'add', '.'); both(t, g, ['commit', '-m', 'base'], ['commit', '-q', '-m', 'base']);
+    for (const d of [t, g]) {
+      write(d, 'big.txt', lines(40).replace('line 3\n', 'LINE THREE\n').replace('line 30\n', 'line 30\nextra\n').replace('line 31\n', ''));
+      fs.rmSync(path.join(d, 'gone.txt')); fs.chmodSync(path.join(d, 'mode.sh'), 0o755);
+      write(d, 'noeol.txt', 'a\nb\nc\n'); write(d, 'bin.dat', Buffer.from([9, 9, 0, 9])); write(d, 'fresh.txt', 'brand\nnew\n');
+    }
+    sameOut(twig(t, 'diff'), git(g, 'diff'), 'worktree diff');
+    twig(t, 'add', 'fresh.txt'); git(g, 'add', 'fresh.txt');
+    sameOut(twig(t, 'diff'), git(g, 'diff'), 'worktree diff after partial add');
+    twig(t, 'add', '-A'); git(g, 'add', '-A');
+    sameOut(twig(t, 'diff', '--staged'), git(g, 'diff', '--staged'), 'staged diff');
+    sameOut(twig(t, 'diff', '--name-status', '--staged'), git(g, 'diff', '--name-status', '--staged'));
+    both(t, g, ['commit', '-m', 'second'], ['commit', '-q', '-m', 'second']);
+    sameOut(twig(t, 'show'), git(g, 'show'), '`show` output');
+    sameOut(twig(t, 'diff', 'HEAD~1', 'HEAD', '--numstat'), git(g, 'diff', 'HEAD~1', 'HEAD', '--numstat'));
+  });
+
+  test('hunk boundaries: changes 6 lines apart share one hunk, 7 lines apart split into two (exactly like git)', () => {
+    const { t, g } = newPair('gap');
+    const base = Array.from({ length: 40 }, (_, i) => `l${i + 1}\n`);
+    for (const d of [t, g]) write(d, 'f', base.join(''));
+    twig(t, 'add', 'f'); git(g, 'add', 'f'); both(t, g, ['commit', '-m', 'base'], ['commit', '-q', '-m', 'base']);
+    for (const gapLines of [0, 1, 5, 6, 7, 8, 12]) {
+      const edited = [...base];
+      edited[9] = 'CHANGED A\n';                          // line 10
+      edited[9 + gapLines + 1] = 'CHANGED B\n';           // `gapLines` untouched lines in between
+      for (const d of [t, g]) write(d, 'f', edited.join(''));
+      const a = twig(t, 'diff').out, b = git(g, 'diff').out;
+      assert.equal(a, b, `gap of ${gapLines} unchanged lines`);
+      assert.equal((a.match(/^@@/gm) ?? []).length, gapLines > 6 ? 2 : 1, `hunk count for gap ${gapLines}`);
+    }
+  });
+
+  test('randomized: our patches are minimal and `git apply` reproduces the new file exactly', () => {
+    const { t, g } = newPair('dfuzz');
+    const r = rng(77);
+    const pool = Array.from({ length: 9 }, (_, i) => `row ${i}\n`);
+    let checked = 0;
+    for (let i = 0; i < 80; i++) {
+      const mk = () => Array.from({ length: r.int(35) }, () => r.pick(pool)).join('');
+      const a = mk(), b = mk();
+      if (a === b || !a) continue;
+      write(t, 'f', a); twig(t, 'add', 'f'); both(t, t, ['commit', '-q', '-m', `a${i}`]);
+      write(t, 'f', b);
+      const patch = twig(t, 'diff').out;
+      const num = twig(t, 'diff', '--numstat').out;
+      write(g, 'f', b); git(g, 'add', 'f'); git(g, 'commit', '-q', '-m', 'x', '--allow-empty');
+      write(g, 'f', a); git(g, 'add', 'f'); git(g, 'commit', '-q', '-m', 'y', '--allow-empty');
+      write(g, 'f', b);
+      assert.equal(num.split('\t').slice(0, 2).join('\t'), git(g, 'diff', '--numstat').out.split('\t').slice(0, 2).join('\t'), 'not minimal');
+      write(g, 'p.patch', patch);
+      write(g, 'f', a);
+      const ap = git(g, 'apply', 'p.patch');
+      assert.equal(ap.status, 0, ap.err);
+      assert.equal(read(g, 'f'), b);
+      twig(t, 'add', 'f'); both(t, t, ['commit', '-q', '-m', `b${i}`]);
+      checked++;
+    }
+    assert.ok(checked > 50);
+  });
+});
