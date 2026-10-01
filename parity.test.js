@@ -40,3 +40,55 @@ describe('object formats are byte-identical to git', () => {
     assert.equal(git(t, 'cat-file', '-p', 'HEAD:a/b/c.txt').out, 'deeper\n');
     assert.equal(git(t, 'log', '--format=%an|%ae|%cn|%s').out, 'Ada Lovelace|ada@example.com|Grace Hopper|c2\nAda Lovelace|ada@example.com|Grace Hopper|c1\n');
   });
+
+  test('hash-object, cat-file and ls-tree agree with git on arbitrary bytes', () => {
+    const { t, g } = newPair('plumb');
+    const r = rng(5);
+    for (let i = 0; i < 25; i++) {
+      const buf = Buffer.from(Array.from({ length: r.int(300) }, () => r.int(256)));
+      write(t, 'f', buf); write(g, 'f', buf);
+      assert.equal(twig(t, 'hash-object', 'f').out, git(g, 'hash-object', 'f').out);
+    }
+    write(t, 'd/x', 'x\n'); write(t, 'y', 'y\n'); write(g, 'd/x', 'x\n'); write(g, 'y', 'y\n');
+    twig(t, 'add', '.'); git(g, 'add', '.');
+    assert.equal(twig(t, 'write-tree').out, git(g, 'write-tree').out);
+    const tree = twig(t, 'write-tree').out.trim();
+    sameOut(twig(t, 'ls-tree', '-r', tree), git(g, 'ls-tree', '-r', tree));
+    sameOut(twig(t, 'ls-tree', tree), git(g, 'ls-tree', tree));
+    sameOut(twig(t, 'cat-file', '-p', tree), git(g, 'cat-file', '-p', tree));
+    assert.equal(twig(t, 'cat-file', '-t', tree).out, 'tree\n');
+    assert.equal(twig(t, 'cat-file', '-s', tree).out, git(g, 'cat-file', '-s', tree).out);
+  });
+});
+
+describe('twig reads repositories created by real git', () => {
+  test('log, status, ls-files, checkout and diff on a git-made history (index has git extensions)', () => {
+    const g = tmp('gitmade');
+    git(g, 'init', '-q', '-b', 'main');
+    const date = (n) => ({ GIT_AUTHOR_DATE: `${1700000000 + n * 100} +0000`, GIT_COMMITTER_DATE: `${1700000000 + n * 100} +0000` });
+    const commit = (n, msg) => { git(g, 'add', '-A'); run('git', ['commit', '-q', '-m', msg], g, date(n)); };
+    write(g, 'a.txt', 'one\n'); write(g, 'dir/b.txt', 'bee\n'); commit(1, 'first');
+    git(g, 'checkout', '-q', '-b', 'feature');
+    write(g, 'dir/c.txt', 'sea\n'); write(g, 'a.txt', 'one\ntwo\n'); commit(2, 'feature work');
+    git(g, 'checkout', '-q', 'main'); write(g, 'z.txt', 'zed\n'); commit(3, 'main work');
+    assert.equal(twig(g, 'status', '-s').out, '');
+    sameOut(twig(g, 'ls-files', '-s'), git(g, 'ls-files', '-s'));
+    sameOut(twig(g, 'log'), git(g, 'log'));
+    sameOut(twig(g, 'log', 'feature', '--oneline'), git(g, 'log', 'feature', '--oneline'));
+    assert.equal(twig(g, 'checkout', 'feature').status, 0);
+    assert.equal(read(g, 'a.txt'), 'one\ntwo\n');
+    assert.equal(git(g, 'status', '--porcelain').out, '', 'git must see the tree twig checked out as clean');
+    assert.ok(!fs.existsSync(path.join(g, 'z.txt')));
+    sameOut(twig(g, 'diff', 'main', 'feature'), git(g, 'diff', 'main', 'feature'));
+    assert.equal(git(g, 'symbolic-ref', 'HEAD').out, 'refs/heads/feature\n');
+  });
+
+  test('a repository that only has packed objects fails with a clear message, not a crash', () => {
+    const g = tmp('packed');
+    git(g, 'init', '-q', '-b', 'main'); write(g, 'f', 'x\n'); git(g, 'add', '.');
+    run('git', ['commit', '-q', '-m', 'm'], g); git(g, 'gc', '-q');
+    const r = twig(g, 'log');
+    assert.notEqual(r.status, 0);
+    assert.match(r.err, /packfiles/);
+  });
+});
