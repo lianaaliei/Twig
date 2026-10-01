@@ -92,3 +92,37 @@ describe('twig reads repositories created by real git', () => {
     assert.match(r.err, /packfiles/);
   });
 });
+
+describe('status matches `git status --porcelain` under random edits', () => {
+  test('300 random file operations, compared after every step', () => {
+    const { t, g } = newPair('status');
+    const r = rng(2024);
+    const names = ['a.txt', 'b.txt', 'src/x.js', 'src/y.js', 'src/deep/z.js', 'docs/readme.md', 'new/one.txt', 'new/two.txt', 'build/out.o', 'solo'];
+    write(t, '.gitignore', 'build/\n*.log\n'); write(g, '.gitignore', 'build/\n*.log\n');
+    let compared = 0;
+    for (let i = 0; i < 300; i++) {
+      const name = r.pick(names), op = r.int(7);
+      for (const d of [t, g]) {
+        const f = path.join(d, name);
+        if (op === 0 || op === 1) write(d, name, `content ${i}\n`);
+        else if (op === 2) fs.rmSync(f, { force: true });
+        else if (op === 3) write(d, 'debug.log', 'ignored\n');
+        else if (op === 4 && fs.existsSync(f)) fs.chmodSync(f, fs.statSync(f).mode & 0o100 ? 0o644 : 0o755);
+      }
+      if (op === 4) { /* mode toggles hit both identically */ }
+      if (op === 5) {
+        const a = r.pick(['add -A', `add ${name}`, 'add .']);
+        both(t, g, a.split(' '));
+      }
+      if (op === 6) {
+        both(t, g, ['add', '-A']); const date = both(t, g, ['commit', '-q', '-m', `c${i}`], ['commit', '-q', '-m', `c${i}`]);
+        void date;
+      }
+      const a = twig(t, 'status', '--porcelain').out;
+      const b = git(g, '-c', 'status.renames=false', 'status', '--porcelain').out;
+      assert.equal(a, b, `status diverged at step ${i} (op ${op} on ${name})`);
+      compared++;
+    }
+    assert.equal(compared, 300);
+  });
+});
