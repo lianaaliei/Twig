@@ -250,3 +250,46 @@ describe('branches, checkout and reset', () => {
     assert.equal(read(p.t, 'f'), '1\n'); assert.equal(twig(p.t, 'status', '-s').out, '');
   });
 });
+
+describe('.gitignore handling matches git', () => {
+  test('globs, anchoring, directory-only, negation, ** and nested ignore files', () => {
+    const { t, g } = newPair('ign');
+    for (const d of [t, g]) {
+      write(d, '.gitignore', '*.log\n/root-only.txt\nbuild/\n!keep.log\ndocs/**/*.tmp\n# comment\n\n*.o\n');
+      write(d, 'sub/.gitignore', 'secret*\n!secret-ok\n');
+      for (const f of ['a.log', 'keep.log', 'root-only.txt', 'sub/root-only.txt', 'build/x.c', 'src/build/y.c', 'docs/a/b/c.tmp', 'docs/c.tmp', 'src/m.o', 'sub/secret1', 'sub/secret-ok', 'sub/deep/secret2', 'plain.txt', 'newdir/inside.txt', 'emptyignored/z.log']) write(d, f, 'x\n');
+    }
+    assert.equal(twig(t, 'status', '--porcelain').out, git(g, 'status', '--porcelain').out);
+    twig(t, 'add', '.'); git(g, 'add', '.');
+    assert.equal(twig(t, 'ls-files').out, git(g, 'ls-files').out);
+    assert.match(twig(t, 'add', 'a.log').err, /ignored/);
+    assert.match(twig(t, 'add', 'build/x.c').err, /ignored/);
+  });
+});
+
+const NO_ID = { GIT_AUTHOR_NAME: undefined, GIT_AUTHOR_EMAIL: undefined, GIT_COMMITTER_NAME: undefined, GIT_COMMITTER_EMAIL: undefined };
+
+describe('robustness and error handling', () => {
+  test('clear errors outside a repo, with no identity, nothing to commit, bad revisions', () => {
+    const d = tmp('err');
+    const r = twig(d, 'status');
+    assert.equal(r.status, 128); assert.match(r.err, /not a git repository/);
+    twig(d, 'init');
+    const noId = run('node', [path.resolve('bin/twig.js'), 'commit', '-m', 'x'], d, NO_ID);
+    assert.match(noId.err, /nothing to commit|identity/);
+    write(d, 'f', '1\n'); twig(d, 'add', 'f');
+    const noIdentity = run('node', [path.resolve('bin/twig.js'), 'commit', '-m', 'x'], d, NO_ID);
+    assert.match(noIdentity.err, /identity/);
+    twig(d, 'config', 'user.name', 'Cfg User'); twig(d, 'config', 'user.email', 'cfg@x.io');
+    const ok = run('node', [path.resolve('bin/twig.js'), 'commit', '-m', 'from config'], d, NO_ID);
+    assert.equal(ok.status, 0, ok.err);
+    assert.equal(git(d, 'log', '--format=%an <%ae>').out, 'Cfg User <cfg@x.io>\n');
+    assert.match(twig(d, 'commit', '-m', 'again').err, /nothing to commit/);
+    assert.match(twig(d, 'commit', '-m', '').err, /nothing to commit|empty/);
+    assert.match(twig(d, 'add', 'missing.txt').err, /did not match any files/);
+    assert.match(twig(d, 'log', 'nope').err, /unknown revision/);
+    assert.match(twig(d, 'checkout', 'nope').err, /unknown revision/);
+    assert.match(twig(d, 'frobnicate').err, /not a twig command/);
+    assert.match(twig(d, 'commit', '--bogus').err, /unknown option/);
+    assert.equal(twig(d, 'init').out.startsWith('Reinitialized'), true);
+  });
