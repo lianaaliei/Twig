@@ -149,3 +149,79 @@ describe('merge against real `git merge`', () => {
     assert.ok(clean >= 8 && conflicted >= 8, `want a mix of outcomes, got ${clean} clean / ${conflicted} conflicted`);
   });
 });
+
+describe('branches, checkout and reset', () => {
+  const setup = (label) => {
+    const p = newPair(label);
+    commit(p, 'one', (d) => { write(d, 'a.txt', 'a1\n'); write(d, 'shared.txt', 's\n'); });
+    branch(p, 'dev');
+    commit(p, 'dev: add dir', (d) => { write(d, 'deep/er/file.txt', 'dev only\n'); write(d, 'a.txt', 'a-dev\n'); });
+    checkout(p, 'main');
+    return p;
+  };
+
+  test('switching branches rewrites files, removes the other branch\'s files and prunes empty directories', () => {
+    const { t, g } = setup('co1');
+    assert.ok(!fs.existsSync(path.join(t, 'deep')));
+    assert.equal(twig(t, 'checkout', 'dev').status, 0);
+    git(g, 'checkout', '-q', 'dev');
+    assert.equal(read(t, 'deep/er/file.txt'), 'dev only\n');
+    assert.equal(twig(t, 'status', '-s').out, ''); assert.equal(git(t, 'status', '--porcelain').out, '', 'git sees our checkout as clean');
+    twig(t, 'checkout', 'main'); git(g, 'checkout', '-q', 'main');
+    assert.ok(!fs.existsSync(path.join(t, 'deep')), 'empty parent dirs must be pruned');
+    assert.equal(read(t, 'a.txt'), 'a1\n');
+    assert.equal(twig(t, 'branch').out, git(g, 'branch').out);
+  });
+
+  test('refuses to lose local changes, and leaves the tree untouched when it refuses', () => {
+    const { t } = setup('co2');
+    write(t, 'a.txt', 'precious unsaved work\n');
+    const r = twig(t, 'checkout', 'dev');
+    assert.equal(r.status, 128);
+    assert.match(r.err, /would be overwritten/); assert.match(r.err, /a\.txt/);
+    assert.equal(read(t, 'a.txt'), 'precious unsaved work\n');
+    assert.equal(twig(t, 'branch', '--show-current').out, 'main\n');
+    write(t, 'shared.txt', 'edited, but identical on both branches\n');          // not touched by dev -> carried over
+    twig(t, 'checkout', '-f', 'dev');
+    assert.equal(read(t, 'a.txt'), 'a-dev\n');
+    write(t, 'deep/er/file.txt', 'x');                                        // exists on dev, so now modified
+    twig(t, 'checkout', 'main', '--', '.'); // no-op restore of tracked files is allowed
+    const staged = tmp('stg'); twig(staged, 'init');
+    write(staged, 'f', '1\n'); twig(staged, 'add', 'f'); run('node', [path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'twig.js'), 'commit', '-m', 'a'], staged);
+    twig(staged, 'checkout', '-b', 'b2');
+    write(staged, 'f', '2\n'); twig(staged, 'add', 'f'); twig(staged, 'commit', '-m', 'b');
+    twig(staged, 'checkout', 'main');
+    write(staged, 'g', 'staged new\n'); twig(staged, 'add', 'g');
+    twig(staged, 'checkout', 'b2');                                           // staged-but-unrelated file survives the switch
+    assert.equal(twig(staged, 'status', '-s').out, 'A  g\n');
+  });
+
+  test('an untracked file that the target branch would overwrite blocks the switch', () => {
+    const { t } = setup('co3');
+    write(t, 'deep/er/file.txt', 'my own untracked file\n');
+    const r = twig(t, 'checkout', 'dev');
+    assert.equal(r.status, 128); assert.match(r.err, /untracked file would be overwritten/);
+    assert.equal(read(t, 'deep/er/file.txt'), 'my own untracked file\n');
+  });
+
+  test('detached HEAD, relative revisions, tags and branch deletion rules', () => {
+    const p = setup('co4');
+    const first = twig(p.t, 'rev-parse', 'HEAD').out.trim();
+    commit(p, 'two', (d) => write(d, 'two.txt', '2\n')); commit(p, 'three', (d) => write(d, 'three.txt', '3\n'));
+    assert.equal(twig(p.t, 'rev-parse', 'HEAD~2').out, git(p.g, 'rev-parse', 'HEAD~2').out);
+    assert.equal(twig(p.t, 'rev-parse', 'HEAD~2').out.trim(), first);
+    assert.equal(twig(p.t, 'rev-parse', 'HEAD^').out, git(p.g, 'rev-parse', 'HEAD^').out);
+    twig(p.t, 'tag', 'v1', 'HEAD~1'); git(p.g, 'tag', 'v1', 'HEAD~1');
+    assert.equal(twig(p.t, 'rev-parse', 'v1').out, git(p.g, 'rev-parse', 'v1').out);
+    assert.equal(twig(p.t, 'tag').out, 'v1\n');
+    assert.equal(twig(p.t, 'checkout', 'v1').status, 0);
+    assert.equal(twig(p.t, 'branch', '--show-current').out, '');
+    assert.match(twig(p.t, 'status').out, /HEAD detached at/);
+    assert.ok(!fs.existsSync(path.join(p.t, 'three.txt')));
+    twig(p.t, 'checkout', 'main');
+    assert.equal(twig(p.t, 'branch', '-d', 'dev').status, 128, 'unmerged branch must not be deleted by -d');
+    assert.equal(twig(p.t, 'branch', '-D', 'dev').status, 0);
+    assert.equal(twig(p.t, 'branch', 'bad..name').status, 128);
+    assert.equal(twig(p.t, 'branch', 'main').status, 128);
+    assert.equal(twig(p.t, 'log', '--oneline', '-2').out, git(p.g, 'log', '--oneline', '-2').out);
+  });
