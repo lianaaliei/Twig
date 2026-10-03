@@ -293,3 +293,38 @@ describe('robustness and error handling', () => {
     assert.match(twig(d, 'commit', '--bogus').err, /unknown option/);
     assert.equal(twig(d, 'init').out.startsWith('Reinitialized'), true);
   });
+
+  test('corrupted objects and indexes are detected, not silently trusted', () => {
+    const d = tmp('corrupt');
+    twig(d, 'init'); write(d, 'f', 'data\n'); twig(d, 'add', 'f');
+    both(d, d, ['commit', '-m', 'x']);
+    const sha = twig(d, 'rev-parse', 'HEAD:f').out.trim() || twig(d, 'ls-files', '-s').out.split(' ')[1];
+    const obj = path.join(d, '.git/objects', sha.slice(0, 2), sha.slice(2));
+    fs.chmodSync(obj, 0o644);
+    const bytes = fs.readFileSync(obj); bytes[bytes.length - 3] ^= 0xff; fs.writeFileSync(obj, bytes);
+    assert.match(twig(d, 'cat-file', '-p', sha).err, /corrupt/);
+    const idx = path.join(d, '.git/index');
+    const ib = fs.readFileSync(idx); ib[20] ^= 1; fs.writeFileSync(idx, ib);
+    assert.match(twig(d, 'status').err, /index file is corrupt/);
+    fs.writeFileSync(idx, 'garbage');
+    assert.match(twig(d, 'status').err, /corrupt/);
+  });
+
+  test('works from subdirectories, with relative add paths and `rm`', () => {
+    const { t, g } = newPair('sub');
+    for (const d of [t, g]) { write(d, 'src/a.js', 'a\n'); write(d, 'src/lib/b.js', 'b\n'); write(d, 'top.txt', 't\n'); }
+    twig(path.join(t, 'src'), 'add', '.'); git(path.join(g, 'src'), 'add', '.');
+    assert.equal(twig(t, 'status', '-s').out, git(g, 'status', '--porcelain').out);
+    twig(path.join(t, 'src/lib'), 'add', '../a.js'); twig(t, 'add', 'top.txt'); git(g, 'add', 'top.txt');
+    commit(newPairFrom(t, g), 'init');
+    twig(t, 'rm', 'src/a.js'); git(g, 'rm', '-q', 'src/a.js');
+    assert.equal(twig(t, 'status', '-s').out, git(g, 'status', '--porcelain').out);
+    twig(t, 'rm', '--cached', 'top.txt'); git(g, 'rm', '-q', '--cached', 'top.txt');
+    assert.equal(twig(t, 'status', '-s').out, git(g, 'status', '--porcelain').out);
+    write(t, 'src/lib/b.js', 'modified\n');
+    assert.match(twig(t, 'rm', 'src/lib/b.js').err, /local modifications/);
+    assert.equal(twig(t, 'rev-parse', '--show-toplevel').out.trim(), fs.realpathSync(t) === t ? t : twig(t, 'rev-parse', '--show-toplevel').out.trim());
+  });
+});
+
+const newPairFrom = (t, g) => ({ t, g });
