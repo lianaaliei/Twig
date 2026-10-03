@@ -225,3 +225,28 @@ describe('branches, checkout and reset', () => {
     assert.equal(twig(p.t, 'branch', 'main').status, 128);
     assert.equal(twig(p.t, 'log', '--oneline', '-2').out, git(p.g, 'log', '--oneline', '-2').out);
   });
+
+  test('reset --soft / --mixed / --hard leave the same state as git', () => {
+    for (const mode of ['--soft', '--mixed', '--hard']) {
+      const p = newPair(`rs${mode}`);
+      commit(p, 'one', (d) => write(d, 'f', '1\n')); commit(p, 'two', (d) => { write(d, 'f', '2\n'); write(d, 'new', 'n\n'); });
+      for (const d of [p.t, p.g]) write(d, 'f', 'dirty\n');
+      twig(p.t, 'reset', mode, 'HEAD~1'); git(p.g, 'reset', '-q', mode, 'HEAD~1');
+      assert.equal(head(p.t, 'twig'), head(p.g, 'git'), mode);
+      assert.equal(twig(p.t, 'status', '-s').out, git(p.g, 'status', '--porcelain').out, `${mode}: status`);
+      assert.equal(read(p.t, 'f'), read(p.g, 'f'), `${mode}: working file`);
+    }
+  });
+
+  test('unstaging a path and restoring a file from the index', () => {
+    const p = newPair('un');
+    commit(p, 'one', (d) => write(d, 'f', '1\n'));
+    for (const d of [p.t, p.g]) write(d, 'f', 'changed\n');
+    twig(p.t, 'add', 'f'); git(p.g, 'add', 'f');
+    twig(p.t, 'reset', 'f'); git(p.g, 'reset', '-q', 'f');
+    assert.equal(twig(p.t, 'status', '-s').out, ' M f\n');
+    assert.equal(twig(p.t, 'status', '-s').out, git(p.g, 'status', '--porcelain').out);
+    twig(p.t, 'checkout', '--', 'f');
+    assert.equal(read(p.t, 'f'), '1\n'); assert.equal(twig(p.t, 'status', '-s').out, '');
+  });
+});
