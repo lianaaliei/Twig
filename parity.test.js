@@ -196,3 +196,17 @@ describe('diff output', () => {
     assert.ok(checked > 50);
   });
 });
+
+describe('racily-clean files (same size, same mtime) are still detected as modified', () => {
+  test('status rehashes entries that are as new as the index itself', () => {
+    const { t, g } = newPair('racy');
+    // Whole-second timestamps in the near future are stored exactly in the index, so after the rewrite below the stat
+    // data (size + mtime) is byte-for-byte identical. Only the "racy" rule can notice that the content changed.
+    const when = Math.floor(Date.now() / 1000) + 30;
+    for (const d of [t, g]) { write(d, 'f', 'AAAA\n'); fs.utimesSync(path.join(d, 'f'), when, when); }
+    twig(t, 'add', 'f'); git(g, 'add', 'f');
+    for (const d of [t, g]) { write(d, 'f', 'BBBB\n'); fs.utimesSync(path.join(d, 'f'), when, when); }
+    assert.equal(twig(t, 'status', '-s').out, 'AM f\n');
+    assert.equal(twig(t, 'status', '-s').out, git(g, 'status', '--porcelain').out);
+  });
+});
