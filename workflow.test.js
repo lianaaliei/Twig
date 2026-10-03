@@ -80,3 +80,72 @@ describe('merge against real `git merge`', () => {
     assert.equal(parents(p.t, 'twig').length, 2);
     assert.equal(git(p.t, 'fsck', '--strict').status, 0);
   });
+
+  test('modify/delete, add/add and binary conflicts are reported like git (status codes and stages)', () => {
+    const p = newPair('m4');
+    commit(p, 'base', (d) => { write(d, 'keep.txt', 'k\n'); write(d, 'gone.txt', 'will change\n'); write(d, 'bin.dat', Buffer.from([0, 1, 2, 3])); });
+    branch(p, 'other');
+    commit(p, 'other', (d) => { fs.rmSync(path.join(d, 'gone.txt')); write(d, 'added.txt', 'from other\n'); write(d, 'bin.dat', Buffer.from([0, 9, 9, 9])); });
+    checkout(p, 'main');
+    commit(p, 'main', (d) => { write(d, 'gone.txt', 'edited on main\n'); write(d, 'added.txt', 'from main\n'); write(d, 'bin.dat', Buffer.from([0, 7, 7, 7])); });
+    const [a, b] = mergeBoth(p, 'other');
+    assert.equal(a.status, 1); assert.equal(b.status, 1);
+    assert.equal(twig(p.t, 'status', '-s').out, git(p.g, 'status', '--porcelain').out);
+    const [u1, u2] = unmerged(p); assert.equal(u1, u2);
+    assert.equal(read(p.t, 'gone.txt'), 'edited on main\n');
+    assert.deepEqual(fs.readFileSync(path.join(p.t, 'bin.dat')), Buffer.from([0, 7, 7, 7]));
+    assert.match(twig(p.t, 'merge', '--abort').err, /aborted/i);
+    assert.equal(twig(p.t, 'status', '-s').out, '');
+    assert.equal(read(p.t, 'gone.txt'), 'edited on main\n');
+    assert.ok(!fs.existsSync(path.join(p.t, '.git/MERGE_HEAD')));
+  });
+
+  test('both sides deleting a file, and a mode change merged with a content edit', () => {
+    const p = newPair('m5');
+    commit(p, 'base', (d) => { write(d, 'x.txt', 'x\n'); write(d, 'run.sh', '#!/bin/sh\necho 1\n'); });
+    branch(p, 'side');
+    commit(p, 'side', (d) => { fs.rmSync(path.join(d, 'x.txt')); fs.chmodSync(path.join(d, 'run.sh'), 0o755); });
+    checkout(p, 'main');
+    commit(p, 'main', (d) => { fs.rmSync(path.join(d, 'x.txt')); write(d, 'run.sh', '#!/bin/sh\necho 2\n'); });
+    const [a, b] = mergeBoth(p, 'side');
+    assert.equal(a.status, 0, a.err); assert.equal(b.status, 0, b.err);
+    assert.equal(treeOf(p.t, 'twig'), treeOf(p.g, 'git'));
+    assert.equal(twig(p.t, 'ls-files', '-s').out, git(p.g, 'ls-files', '-s').out);
+    assert.ok(fs.statSync(path.join(p.t, 'run.sh')).mode & 0o100);
+  });
+
+  test('40 randomized merges: same outcome, same conflicts, byte-identical files as git', () => {
+    const r = rng(8675309);
+    let clean = 0, conflicted = 0;
+    for (let trial = 0; trial < 40; trial++) {
+      const p = newPair(`fz${trial}`);
+      const names = ['a.txt', 'b.txt', 'c.txt'];
+      const base = Object.fromEntries(names.map((n) => [n, Array.from({ length: 4 + r.int(10) }, (_, i) => `${n} l${i}\n`)]));
+      const edit = (lines) => {
+        const out = [...lines];
+        for (let k = r.int(4); k > 0; k--) {
+          const at = r.int(out.length + 1), kind = r.int(3);
+          if (kind === 0) out.splice(at, 0, `new ${r.int(5)}\n`);
+          else if (kind === 1 && out.length > 1) out.splice(Math.min(at, out.length - 1), 1);
+          else if (out.length) out[Math.min(at, out.length - 1)] = `changed ${r.int(5)}\n`;
+        }
+        return out;
+      };
+      commit(p, 'base', (d) => names.forEach((n) => write(d, n, base[n].join(''))));
+      branch(p, 'feature');
+      const fe = Object.fromEntries(names.map((n) => [n, r.int(2) ? edit(base[n]) : base[n]]));
+      if (names.every((n) => fe[n].join('') === base[n].join(''))) fe['b.txt'] = [...fe['b.txt'], 'feature only\n'];
+      commit(p, 'feature', (d) => names.forEach((n) => write(d, n, fe[n].join(''))));
+      checkout(p, 'main');
+      const me = Object.fromEntries(names.map((n) => [n, r.int(2) ? edit(base[n]) : base[n]]));
+      if (names.every((n) => me[n].join('') === base[n].join(''))) me['a.txt'] = [...me['a.txt'], 'main only\n'];
+      commit(p, 'main', (d) => names.forEach((n) => write(d, n, me[n].join(''))));
+      const [a, b] = mergeBoth(p, 'feature');
+      assert.equal(a.status, b.status, `trial ${trial}: exit codes differ\ntwig: ${a.out}${a.err}\ngit: ${b.out}${b.err}`);
+      for (const n of names) assert.equal(read(p.t, n), read(p.g, n), `trial ${trial}: ${n} differs`);
+      assert.equal(twig(p.t, 'status', '-s').out, git(p.g, 'status', '--porcelain').out, `trial ${trial}: status`);
+      if (a.status === 0) { clean++; assert.equal(head(p.t, 'twig'), head(p.g, 'git'), `trial ${trial}: merge commit differs`); } else { conflicted++; const [u1, u2] = unmerged(p); assert.equal(u1, u2, `trial ${trial}: index stages`); }
+    }
+    assert.ok(clean >= 8 && conflicted >= 8, `want a mix of outcomes, got ${clean} clean / ${conflicted} conflicted`);
+  });
+});
